@@ -1,0 +1,18 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//HKC Magdeburg-Barleben e.V.//San-Ju-Nen//DE
+CALSCALE:GREGORIAN
+METHOD:PUBLISH
+BEGIN:VEVENT
+UID:san-ju-nen-2027@hkc-magdeburg.de
+DTSTAMP:20261029T190000Z
+DTSTART;VALUE=DATE:20270903
+DTEND;VALUE=DATE:20270906
+SUMMARY:San-Ju-Nen – Jubiläumslehrgang HKC
+LOCATION:Mittellandhalle Barleben\, Breiteweg 147\, 39179 Barleben
+DESCRIPTION:30 Jahre HKC – San-Ju-Nen Jubiläumslehrgang mit Johan La Gra
+ nge\, Koichiro Okuma und Thomas Schulze.\nInfos & Anmeldung: https://www.h
+ kc-magdeburg.de/san-ju-nen/
+URL:https://www.hkc-magdeburg.de/san-ju-nen/
+END:VEVENT
+END:VCALENDAR

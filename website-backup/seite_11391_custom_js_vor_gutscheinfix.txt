@@ -1,0 +1,118 @@
+<script>
+/* Anmeldeseite: Seite startet oben, 'JETZT ANMELDEN' springt ohne #-Anker in der Adresse */
+(function(){
+  if ('scrollRestoration' in history) { history.scrollRestoration = 'manual'; }
+  if (location.hash === '#anmeldung') { history.replaceState(null, '', location.pathname + location.search); window.scrollTo(0, 0); }
+  document.addEventListener('click', function (e) {
+    var a = e.target.closest ? e.target.closest('a.sjn-jump') : null;
+    if (!a) { return; }
+    var t = document.getElementById('anmeldung');
+    if (!t) { return; }
+    e.preventDefault();
+    t.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  });
+})();
+
+/* Anmeldeseite: Sprachumschaltung DE/EN – gleicher Speicher-Schlüssel wie die Infoseite.
+   Texte stehen im BeBuilder doppelt (Sektionen mit Klasse lang-de / lang-en).
+   Das Formular wird nur in der Anzeige übersetzt; Werte und Feldnamen bleiben unverändert. */
+(function(){
+  var STORAGE_KEY = 'website-language';
+  var FORM_EN = {
+    'Anmeldung & Ticketkauf': 'Registration & Tickets',
+    'San-Ju-Nen – Jubiläumslehrgang': 'San-Ju-Nen – Anniversary Seminar',
+    '3. bis 5. September 2027': '3 to 5 September 2027',
+    'Graduierung': 'Grade',
+    '- Bitte wählen -': '- Please select -',
+    'Bitte auf die korrekte Eingabe der Mailadresse achten. An diese Adresse wird die Bestätigungsmail geschickt. Es kann vorkommen, dass die Bestätigungsmail im Spam-Ordner des jeweiligen Postfachs landet. Wir bitten dies zu prüfen.': 'Please make sure your email address is correct – the confirmation email will be sent to it. It may end up in your spam folder, so please check there as well.',
+    'Ticketkauf': 'Ticket',
+    '3-Tages-Ticket – Teilnehmer bis 10 Jahre': '3-day ticket – participants up to 10 years',
+    '3-Tages-Ticket – Teilnehmer ab 11 Jahre': '3-day ticket – participants aged 11 and over',
+    'Tagesticket Samstag – Teilnehmer bis 10 Jahre': 'Saturday day ticket – participants up to 10 years',
+    'Tagesticket Samstag – Teilnehmer ab 11 Jahre': 'Saturday day ticket – participants aged 11 and over',
+    'Persönlicher Gutscheincode iHv 10€ (optional) – nur für HKC-Mitglieder': 'Personal voucher code worth €10 (optional) – HKC members only',
+    'Einlösen': 'Apply',
+    'Zahlungsmethode': 'Payment method',
+    'Rechnungskauf': 'Bank transfer (invoice)',
+    'Ich stimme zu, dass die von mir übermittelten Informationen gespeichert werden, damit meine Anfrage beantwortet werden kann': 'I agree that the information I submit will be stored so that my request can be processed',
+    'Bei Anmeldung im Vorverkauf wird die Überweisung des Lehrgangsbetrages verbindlich zugesichert. Bei Stornierung gilt (Lehrgangsbeginn 03.09.2027): bis 60 Tage vor dem Lehrgang (bis 05.07.2027): 50 % Erstattung des Ticketpreises; bis 14 Tage vor dem Lehrgang (bis 20.08.2027): 10 % Erstattung des Ticketpreises; weniger als 14 Tage vor dem Lehrgang (ab 21.08.2027): keine Erstattung.': 'By registering in advance you bindingly commit to paying the seminar fee. Cancellation policy (seminar starts 3 September 2027): up to 60 days before (until 5 July 2027): 50 % refund of the ticket price; up to 14 days before (until 20 August 2027): 10 % refund; less than 14 days before (from 21 August 2027): no refund.',
+    'Dieses Feld ist erforderlich': 'This field is required',
+    'Bitte wähle deine Graduierung aus.': 'Please select your grade.',
+    'Dieser Gutscheincode wurde bereits eingelöst.': 'This voucher code has already been redeemed.',
+    'Dieser Gutscheincode ist hier nicht gültig.': 'This voucher code is not valid here.',
+    'Dieser Gutscheincode ist abgelaufen.': 'This voucher code has expired.'
+  };
+  var PLACEHOLDER_EN = { 'Vorname': 'First name', 'Nachname': 'Last name', 'Dojo': 'Dojo', 'Alter': 'Age', 'Email Adresse': 'Email address', 'Code eingeben': 'Enter code' };
+  var originals = new WeakMap(), phOriginals = new WeakMap(), busy = false;
+
+  function isBuilderPreview(){ try { return window.self !== window.top; } catch (e) { return true; } }
+  function getLang(){ return document.documentElement.getAttribute('data-lang') === 'en' ? 'en' : 'de'; }
+
+  function translateText(text){
+    var t = text.trim(); if (!t) { return null; }
+    if (FORM_EN[t]) { return text.replace(t, FORM_EN[t]); }
+    if (/^verbindlich bestellen/.test(t)) { return text.replace('verbindlich bestellen', 'Place binding order'); }
+    if (/^Gutschein /.test(t)) { return text.replace('Gutschein ', 'Voucher '); }
+    return null;
+  }
+
+  function translateForm(){
+    var form = document.querySelector('form[data-form_id="30"]'); if (!form || busy) { return; }
+    busy = true;
+    var en = getLang() === 'en';
+    var walker = document.createTreeWalker(form, NodeFilter.SHOW_TEXT, null), n;
+    while ((n = walker.nextNode())) {
+      if (en) {
+        var orig = originals.has(n) ? originals.get(n) : n.nodeValue;
+        var tr = translateText(orig);
+        if (tr !== null) { if (!originals.has(n)) { originals.set(n, n.nodeValue); } if (n.nodeValue !== tr) { n.nodeValue = tr; } }
+        else if (originals.has(n) && originals.get(n) !== n.nodeValue) { originals.set(n, n.nodeValue); }
+      } else if (originals.has(n)) {
+        if (n.nodeValue !== originals.get(n)) { n.nodeValue = originals.get(n); }
+      }
+    }
+    form.querySelectorAll('[placeholder]').forEach(function(el){
+      if (!phOriginals.has(el)) { phOriginals.set(el, el.getAttribute('placeholder')); }
+      var o = phOriginals.get(el);
+      el.setAttribute('placeholder', en && PLACEHOLDER_EN[o] ? PLACEHOLDER_EN[o] : o);
+    });
+    busy = false;
+  }
+
+  function updateButtons(language){
+    document.querySelectorAll('.lang-switch').forEach(function(b){
+      var on = b.dataset.switchLang === language;
+      b.classList.toggle('is-active', on);
+      b.setAttribute('aria-pressed', on ? 'true' : 'false');
+    });
+  }
+
+  function setLanguage(language){
+    document.documentElement.setAttribute('data-lang', language);
+    document.documentElement.classList.add('language-switching-active');
+    document.documentElement.lang = language;
+    try { localStorage.setItem(STORAGE_KEY, language); } catch (e) {}
+    updateButtons(language);
+    translateForm();
+  }
+
+  function init(){
+    if (isBuilderPreview()) { document.documentElement.classList.remove('language-switching-active'); updateButtons('de'); return; }
+    var param = null;
+    try { param = new URLSearchParams(location.search).get('lang'); } catch (e) {}
+    var saved = null;
+    try { saved = localStorage.getItem(STORAGE_KEY); } catch (e) {}
+    var lang = (param === 'en' || param === 'de') ? param : (saved === 'en' || saved === 'de') ? saved : 'de';
+    setLanguage(lang);
+    document.querySelectorAll('.lang-switch').forEach(function(b){
+      b.addEventListener('click', function(){ setLanguage(this.dataset.switchLang); });
+    });
+    var form = document.querySelector('form[data-form_id="30"]');
+    if (form && window.MutationObserver) {
+      new MutationObserver(function(){ if (getLang() === 'en') { translateForm(); } }).observe(form, { childList: true, subtree: true, characterData: true });
+    }
+  }
+
+  if (document.readyState === 'loading') { document.addEventListener('DOMContentLoaded', init); } else { init(); }
+})();
+</script>

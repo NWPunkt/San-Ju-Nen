@@ -1,0 +1,37 @@
+Sicherung 30.10.2026 – Formular 30, vor zweisprachiger Bestätigung/Mail
+
+=====BESTAETIGUNG (redirectTo: samePage) – messageToShow und redirectMessage identisch
+<p>Willkommen beim San-Ju-Nen Jubiläumslehrgang</p>
+<p><strong>03.–05.09.2027, Mittellandhalle Barleben, Breiteweg 147, 39179 Barleben (bei Magdeburg)<br /></strong></p>
+<p>Deine Bestellzusammenfassung:</p>
+<p>Gesamtbetrag: {payment.summary}</p>
+<p>Bezahlmethode: {payment.payment_method}</p>
+<p>Deine Anmeldebestätigung, sowie weitere Informationen erhälst du per E-Mail.</p>
+<p><strong>Stornobedingungen</strong> (Lehrgangsbeginn 03.09.2027):</p><ul><li>bis 60 Tage vor dem Lehrgang (bis 05.07.2027): 50 % Erstattung des Ticketpreises</li><li>bis 14 Tage vor dem Lehrgang (bis 20.08.2027): 10 % Erstattung des Ticketpreises</li><li>weniger als 14 Tage vor dem Lehrgang (ab 21.08.2027): keine Erstattung</li></ul>
+
+=====MAIL BETREFF (Notification "KUNDE Bestätigung Anmeldung/Kauf Rechnung")
+Willkommen {inputs.names_1.first_name} beim Jubiläumslehrgang "San-Ju-Nen" (vom 03. bis 05.09.2027)
+
+=====MAIL TEXT
+<p>Hallo {inputs.names_1.first_name},</p>
+<p>willkommen beim<strong> Jubiläumslehrgang "San-Ju-Nen" (vom 03. bis 05.09.2027) in der Mittellandhalle Barleben, Breiteweg 147, 39179 Barleben (bei Magdeburg).</strong></p>
+<p>Hier findest du deine Bestellzusammenfassung:</p>
+<p>Bestellnummer: <strong>{submission.serial_number}</strong></p>
+<p>Gesamtbetrag: {payment.payment_total}</p>
+<p>Zahlungsmethode: {payment.payment_method}</p>
+<p>&nbsp;</p>
+<p>&nbsp;</p>
+<p>Falls du die<strong> Zahlungsmethode Rechnungskauf</strong> gewählt hast:</p>
+<p>Bitte überweise den Rechnungsbetrag in Höhe von {payment.payment_total} auf folgendes Konto:</p>
+<p>Kontoinhaber: HKC Magdeburg-Barleben e.V.</p>
+<p>IBAN: DE41 8105 3272 0038 9502 24</p>
+<p>BIC: NOALDE21MDG</p>
+<p>Verwendungszweck: San-Ju-Nen 2027, Bestell-Nr. {submission.serial_number}</p>
+<p><strong>Wenn der Kauf per Überweisung erfolgt, muss der Zahlungseingang bis spätestens 27.08.2027 erfolgen. Bei nicht rechtzeitiger Zahlung wird der volle Betrag vor Ort fällig.</strong></p>
+<p>&nbsp;</p>
+<p><strong>Stornobedingungen</strong> (Lehrgangsbeginn 03.09.2027):</p><ul><li>bis 60 Tage vor dem Lehrgang (bis 05.07.2027): 50 % Erstattung des Ticketpreises</li><li>bis 14 Tage vor dem Lehrgang (bis 20.08.2027): 10 % Erstattung des Ticketpreises</li><li>weniger als 14 Tage vor dem Lehrgang (ab 21.08.2027): keine Erstattung</li></ul>
+<p>Deine <strong>Bestellnummer lautet {submission.serial_number}. Bitte zeige diese während der Anmeldung vor.<br /></strong></p>
+<p>Du hast noch fragen zum Lehrgang? Du kannst uns aber auch gerne über unser <a href="https://www.hkc-magdeburg.de/kontakt/">Kontaktformlar</a> oder direkt <a href="mailto:kontakt@hkc-magdeburg.de">kontakt@hkc-magdeburg.de</a> kontaktieren.</p>
+<p>Wir freuen uns über deine Teilnahme, Oss!</p>
+<p>&nbsp;</p>
+<p>dein HKC-TEAM</p>

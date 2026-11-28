@@ -1,0 +1,10 @@
+Slider Revolution – Sicherung vor Bildtausch (29.10.2026)
+Slider: "San Ju Nen" (Alias San-Ju-Nen), Slider-ID 10, Folie-ID 11
+Alter Folienhintergrund:
+  type: image
+  image: https://www.hkc-magdeburg.de/wp-content/uploads/San-Ju-Nen/header-sjn_1_1.jpg
+  imageId: 11136 (Mediathek), imageSourceType: full, imageLib: medialibrary
+Neu:
+  image: https://www.hkc-magdeburg.de/wp-content/uploads/2026/10/header-sjn-srgb.jpg
+  imageId: 11399
+Rückgängig: im Slider-Editor Folie 11 → Hintergrund → Bild wieder header-sjn_1_1.jpg wählen und speichern.

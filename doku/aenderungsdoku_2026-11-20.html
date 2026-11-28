@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<title>San-Ju-Nen Änderungsdokumentation 20.11.2026</title>
+<style>
+  @page { size: A4; margin: 18mm 17mm; }
+  body { font-family: -apple-system, "Helvetica Neue", Arial, sans-serif; font-size: 10.5pt; line-height: 1.5; color: #222; }
+  h1 { color: #8a1c2b; font-size: 22pt; margin: 0 0 4px; }
+  .sub { color: #666; margin: 0 0 16px; }
+  h2 { color: #8a1c2b; font-size: 14pt; border-bottom: 2px solid #8a1c2b; padding-bottom: 3px; margin: 22px 0 10px; break-after: avoid; }
+  table { width: 100%; border-collapse: collapse; margin: 6px 0 10px; }
+  th { background: #f6e6e9; color: #8a1c2b; text-align: left; }
+  th, td { border: 1px solid #ddd; padding: 6px 8px; vertical-align: top; }
+  tr { break-inside: avoid; }
+  .box { background: #f6e6e9; border-left: 4px solid #8a1c2b; padding: 10px 14px; margin: 10px 0; }
+  .note { background: #fdf6e0; border-left: 4px solid #c8a200; padding: 10px 14px; margin: 10px 0; }
+  code { font-family: Menlo, monospace; font-size: 9pt; background: #f2f2f2; padding: 1px 3px; }
+  pre { font-family: Menlo, monospace; font-size: 8.5pt; background: #f4f4f4; border: 1px solid #ddd; padding: 8px; white-space: pre-wrap; word-break: break-word; }
+  ol li, ul li { margin-bottom: 4px; }
+  .small { font-size: 9pt; color: #666; }
+</style>
+</head>
+<body>
+
+<h1>San-Ju-Nen Änderungsdokumentation: QR-Tickets und Check-in</h1>
+<p class="sub">Änderungen seit der Dokumentation vom 11.11.2026 · HKC Magdeburg-Barleben e.V. · Stand: 20.11.2026</p>
+
+<div class="box"><strong>Kurzüberblick:</strong> Für Formular 30 (San-Ju-Nen 2027) gibt es jetzt QR-Tickets für den Einlass.
+Das neue Plugin „HKC Event-Tickets“ (1.2.0) legt für jede Anmeldung einen Ticket-Code an. Die Kundenmail 546 und die
+Bestätigung 520 zeigen den QR-Code. Die 21 bisherigen Anmeldungen haben ihr Ticket am 20.11.2026 um 11:43 per Mail
+bekommen. Die Änderungen kommen aus dem Projekt „Check-in“; Quelle ist dessen Übergabe-Schreiben vom 20.11.2026.</div>
+
+<h2>1. Änderungen im Überblick</h2>
+<table>
+  <tr><th style="width:17%">Wann (20.11.2026)</th><th>Änderung</th><th style="width:22%">Freigabe</th></tr>
+  <tr><td>vormittags</td><td>Neues Plugin <strong>„HKC Event-Tickets“</strong> eingespielt, heute auf <strong>1.2.0</strong> aktualisiert</td><td>Nico</td></tr>
+  <tr><td>vormittags</td><td>Formular 30 im Plugin freigeschaltet (Einstellungen → HKC Event-Tickets): Bezeichnung „San-Ju-Nen 2027“, Datum 03.09.2027, <strong>immer 1 Person je Anmeldung</strong> (jede Person meldet sich einzeln an), Aufschlag Tageskasse 5 €. Für die 21 bestehenden Anmeldungen wurden Tickets angelegt.</td><td>Nico</td></tr>
+  <tr><td>vormittags</td><td><strong>Kundenmail</strong> (Benachrichtigung 546 „KUNDE Bestätigung Anmeldung/Kauf Rechnung“): Block mit QR-Code eingefügt, direkt nach <code>{sjn_vorstand_hinweis}</code>. Sonst nichts geändert.</td><td>Nico: „Ja, so einsetzen“</td></tr>
+  <tr><td>vormittags</td><td><strong>Bestätigung nach dem Absenden</strong> (Formulareinstellungen 520): Block mit QR-Code eingefügt, direkt nach der Zeile „Bezahlmethode: …“. Sonst nichts geändert.</td><td>Nico: „Ja, so einsetzen“</td></tr>
+  <tr><td>11:43</td><td><strong>Ticket-Mail an alle 21 bisherigen Anmeldungen</strong> nachgeschickt (zweisprachig, Betreff „Dein Ticket für San-Ju-Nen 2027 / Your ticket for San-Ju-Nen 2027“), vorher Probe an sysadmin@. Keine Fehlschläge. Steht im Protokoll jedes Eintrags als „Ticket-Mail nachgesendet“.</td><td>Nico: „Ja, an alle 21 senden“ (11:42)</td></tr>
+</table>
+
+<h2>2. Eingefügte Blöcke</h2>
+<p><strong>Mail 546</strong> (nach <code>{sjn_vorstand_hinweis}</code>):</p>
+<pre>&lt;p&gt;&lt;strong&gt;Dein Ticket für den Einlass / Your admission ticket:&lt;/strong&gt;&lt;br&gt;Bitte am Einlass vorzeigen, ausgedruckt oder auf dem Handy. / Please show it at the entrance, printed or on your phone.&lt;/p&gt;
+{hkc_ticket_qr}</pre>
+<p><strong>Bestätigung 520</strong> (nach „Bezahlmethode: …“):</p>
+<pre>&lt;p&gt;&lt;strong&gt;Dein Ticket für den Einlass:&lt;/strong&gt; Bitte am Einlass vorzeigen. Du bekommst es auch per E-Mail.&lt;/p&gt;
+{hkc_ticket_qr}</pre>
+
+<h2>3. Was das Plugin „HKC Event-Tickets“ macht</h2>
+<table>
+  <tr><th style="width:25%">Thema</th><th>Regel</th></tr>
+  <tr><td>Ticket-Code</td><td>Jede Anmeldung bekommt beim Absenden einen Code mit 16 Zeichen (Format XXXX-XXXX-XXXX-XXXX). Der QR-Code enthält <code>HKC1:&lt;Code&gt;</code>.</td></tr>
+  <tr><td>Smartcodes</td><td><code>{hkc_ticket_qr}</code> (QR-Code mit Code und Link), <code>{hkc_ticket_code}</code>, <code>{hkc_ticket_link}</code> für Mails und Bestätigung</td></tr>
+  <tr><td>Ticket-Seite</td><td><code>/?hkc_ticket=&lt;Code&gt;</code> zeigt den QR-Code groß; nicht in Suchmaschinen</td></tr>
+  <tr><td>Datenbank</td><td>Eigene Tabellen <code>wp_hket_tickets</code> (mit Vermerk, ob die Person schon eine Mail mit Ticket bekommen hat) und <code>wp_hket_checkins</code> (Buchungen am Einlass)</td></tr>
+  <tr><td>Schnittstelle</td><td><code>hkc-tickets/v1</code> nur für das HKC Portal, mit eigenem Zugangsschlüssel. Wordfence ist unverändert.</td></tr>
+</table>
+
+<h2>4. Bitte beachten, wenn Formular 30 oder seine Mails geändert werden</h2>
+<ol>
+  <li><strong><code>{hkc_ticket_qr}</code> in Mail 546 und Bestätigung 520 stehen lassen.</strong> Wird die Mail neu aufgebaut, den Block wieder einsetzen. Ohne ihn bekommen neue Anmeldungen keinen QR-Code. Einchecken geht dann trotzdem über Name oder Bestellnummer.</li>
+  <li><strong>Namens- und E-Mail-Feld nicht umbenennen:</strong> Das Plugin liest Vor- und Nachname aus dem ersten Namensfeld (<code>names…</code>) und die Adresse aus dem ersten E-Mail-Feld.</li>
+  <li>Der Satz „Bestellnummer beim Check-in vorzeigen“ in der Mail stimmt weiterhin (Suche nach Bestellnummer geht). Ob er auf den QR-Code umgestellt wird, entscheidet Nico.</li>
+  <li><strong>Papierkorb/Löschen:</strong> Ein Eintrag im Papierkorb erscheint am Einlass als „storniert“ und kann nicht eingecheckt werden. Beim endgültigen Löschen wird das Ticket mit gelöscht.</li>
+  <li><strong>Barzahlung am Einlass:</strong> Die Check-in-App setzt den Eintrag auf bezahlt, genau wie das Fluent-Forms-Backend (Transaktion bezahlt, Notiz „Bar am Einlass kassiert: x € (Name)“). Dabei läuft <code>fluentform/after_payment_status_change</code>; im Plugin „HKC SJN Gutschein“ wird <code>sjn_record_redemption</code> aufgerufen (INSERT IGNORE, also unschädlich).</li>
+  <li>Formular <strong>33</strong> „TEST Check-in – bitte nicht anmelden“ ist eine Kopie von Formular 30 für Tests (passwortgeschützte Seite, Preise 1 €, ohne Gutscheinfeld). Bitte nicht löschen, bis der Check-in fertig ist.</li>
+</ol>
+
+<h2>5. Was noch kommt (Projekt „Check-in“)</h2>
+<table>
+  <tr><th style="width:25%">Punkt</th><th>Inhalt</th></tr>
+  <tr><td>Check-in-App</td><td>Im HKC Portal unter app.hkc-magdeburg.de/portal/checkin/: QR-Code scannen oder nach Namen suchen, Barzahlung erfassen, funktioniert auch ohne Internet. Gebaut und getestet, wird als Nächstes eingespielt.</td></tr>
+  <tr><td>Tageskasse</td><td>Anmeldungen vor Ort mit Aufschlag (bei San-Ju-Nen 5 €), als Einträge in Formular 30. Vorher wird abgestimmt, wie das mit dem Anmeldelimit und den Gutscheinen zusammenpasst.</td></tr>
+  <tr><td>Überweisungen</td><td>Abgleich aus EasyVerein (Rechnungskauf automatisch auf bezahlt)</td></tr>
+  <tr><td>Dashboard</td><td>Anmeldezahlen</td></tr>
+</table>
+
+<div class="note"><strong>Herkunft:</strong> Inhalt übernommen aus <code>~/Documents/Claude/san-ju-nen/Uebergabe-Check-in-QR-Tickets.md</code>
+(Projekt „Check-in“, 20.11.2026). Die Angaben wurden auf der Live-Seite nicht erneut nachgeprüft. Fragen zu Tickets und
+Check-in bitte im Projekt „Check-in“ stellen. Die offenen Punkte aus der Doku vom 11.11.2026 sind hier nicht neu bewertet.</div>
+
+</body>
+</html>
