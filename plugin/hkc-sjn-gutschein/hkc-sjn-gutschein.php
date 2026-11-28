@@ -1,8 +1,8 @@
 <?php
 /**
  * Plugin Name: HKC San-Ju-Nen Gutschein
- * Description: Persönliche Mitglieder-Gutscheincodes für Fluent-Forms-Anmeldungen mit Bezahlung: Mitgliederrabatt je Formular zuschaltbar, Vorstand bei Veranstaltungen kostenfrei, jeder Code einmal pro Veranstaltung. Nächtlicher Abgleich mit EasyVerein.
- * Version: 2.1.0
+ * Description: Persönliche Mitglieder-Gutscheincodes für Fluent-Forms-Anmeldungen mit Bezahlung: Mitgliederrabatt je Formular zuschaltbar, Vorstand bei Veranstaltungen kostenfrei, jeder Code einmal pro Veranstaltung. Codes kommen aus EasyVerein (erzeugt vom HKC Portal), die Website liest nur.
+ * Version: 2.2.0
  * Author: HKC Magdeburg-Barleben e.V.
  * Requires PHP: 7.0
  */
@@ -17,14 +17,20 @@
  *    mit diesem Code existiert, der bezahlt ist, per Rechnung läuft oder 0 € kostet. Abgebrochene PayPal-Versuche zählen nicht.
  *    Coupons werden nach dem Einlösen nicht mehr deaktiviert; "inaktiv" heißt jetzt: Mitglied gekündigt oder von Hand gesperrt.
  *  - Nächtlicher Abgleich (ca. 03:00) mit EasyVerein: Vorstand 100 %, übrige 10 € (bzw. eingestellter Betrag), Coupons
- *    gekündigter Mitglieder inaktiv. Neue aktive Mitglieder bekommen einen Code (Coupon + EasyVerein-Feld "Gutscheincode",
- *    nur wenn das Feld leer ist) nur, wenn der Schalter "Neue Mitglieder automatisch mit Code versorgen" an ist (Standard: aus)
- *    oder per Button "Jetzt Codes vergeben". Sonst zeigt die Einstellungsseite nur eine Vorschau.
- *    Sicherheitsgrenzen: je Lauf höchstens 20 neue Codes und 20 Deaktivierungen.
+ *    gekündigter Mitglieder inaktiv. (Bis 2.1.0 vergab die Website auch neue Codes; seit 2.2.0 macht das das HKC Portal.)
  *  - Token aus HKC_EASYVEREIN_TOKEN (wp-config.php), wird automatisch erneuert (seit 1.4.1).
  *  - Kostenlose Anmeldungen: Zahlungs-Platzhalter werden gefüllt, Smartcode {sjn_vorstand_hinweis} (seit 1.4.2/1.4.3).
  *  - Seit 2.1.0: Das Gutscheinfeld schreibt groß und löst automatisch ein (auf jeder Seite, für alle Formulare mit
  *    Haken); die Einstellungsseite warnt bei Formularen ohne Gutscheinfeld oder ohne Bezahlung.
+ *
+ * Seit 2.2.0 (Übergabe an das HKC Portal): Die Website erzeugt keine Codes mehr und schreibt nichts nach EasyVerein.
+ *  - Nachts (nur lesend) wird das EV-Feld "Gutscheincode" aller Mitglieder gelesen und als FF-Coupon gespiegelt
+ *    (Code normalisiert: Großbuchstaben, nur A–Z/0–9; Titel neuer Coupons "HKC <Nr>"). Geänderter Code: alter Coupon
+ *    inaktiv, neuer Coupon. Ausgetretene/Anträge: inaktiv. Grenzen: >50 neue nur per Klick; liefert EV <90 % der
+ *    bekannten Aktiven, keine Deaktivierungen.
+ *  - Beim Einlösen eines unbekannten Codes: Abfrage aus 5-Minuten-Cache bzw. (höchstens einmal je 5 Minuten) frisch
+ *    aus EV; gültig -> Coupon sofort anlegen; sonst "Dieser Gutscheincode ist unbekannt."
+ *  - Doppelklick-Schutz: Tabelle {prefix}hkc_sjn_redemptions mit UNIQUE(code, form_id) plus kurzer Mutex.
  *
  * Später nachrüstbar, Betrag pro Formular: Fluent Forms rechnet serverseitig in
  * PaymentAction::applyDiscountCodes() mit $coupon->amount aus CouponModel::getValidCoupons() (FF Pro), ohne Filter.
@@ -35,30 +41,30 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-const SJN_PLUGIN_VERSION  = '2.1.0';
+const SJN_PLUGIN_VERSION  = '2.2.0';
 const SJN_LEGACY_FORM_ID  = 30;
 const SJN_USED_MESSAGE    = 'Dieser Gutscheincode wurde bereits eingelöst.';
 const SJN_SETTINGS_OPTION = 'hkc_sjn_settings';
 const SJN_LOG_OPTION      = 'hkc_sjn_sync_log';
-const SJN_PENDING_OPTION  = 'hkc_sjn_ev_pending';
 const SJN_MIGRATED_OPTION = 'hkc_sjn_migrated_200';
 const SJN_MISSING_OPTION  = 'hkc_sjn_missing_codes';
 const SJN_EV_FIELD_ID     = 603666432;
-const SJN_CODE_ALPHABET   = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
-const SJN_MAX_NEW         = 20;
-const SJN_MAX_DEACTIVATE  = 20;
+const SJN_MAX_NEW         = 50;
 const SJN_NO_FORM         = '0'; // Platzhalter, damit die Liste erlaubter Formulare nie leer ist
 const SJN_TEST_CODE       = 'SJNTEST01';
 const SJN_SYNC_LOCK       = 'hkc_sjn_sync_lock';
+const SJN_EV_CACHE        = 'hkc_sjn_ev_codes';      // Transient: Codes aus EV (5 Minuten)
+const SJN_EV_FRESH_LOCK   = 'hkc_sjn_ev_fresh_lock'; // Transient: frisches Laden höchstens alle 5 Minuten
+const SJN_UNKNOWN_MESSAGE = 'Dieser Gutscheincode ist unbekannt.';
+const SJN_BUSY_MESSAGE    = 'Dieser Gutscheincode wird gerade verarbeitet. Bitte in einer Minute erneut versuchen.';
 
 /* ---------- Einstellungen ---------- */
 
 function sjn_settings() {
 	$s = get_option( SJN_SETTINGS_OPTION );
 	if ( ! is_array( $s ) ) {
-		$s = array( 'event_forms' => array( SJN_LEGACY_FORM_ID ), 'member_forms' => array( SJN_LEGACY_FORM_ID ), 'amount' => 10, 'auto_codes' => false );
+		$s = array( 'event_forms' => array( SJN_LEGACY_FORM_ID ), 'member_forms' => array( SJN_LEGACY_FORM_ID ), 'amount' => 10 );
 	}
-	$s['auto_codes']   = ! empty( $s['auto_codes'] );
 	$s['event_forms']  = array_values( array_unique( array_map( 'intval', (array) ( $s['event_forms'] ?? array() ) ) ) );
 	$s['member_forms'] = array_values( array_unique( array_map( 'intval', (array) ( $s['member_forms'] ?? array() ) ) ) );
 	$s['amount']       = max( 0, (float) ( $s['amount'] ?? 10 ) );
@@ -109,16 +115,59 @@ function sjn_coupon_settings_encode( $settings, $format ) {
 	return 'json' === $format ? wp_json_encode( $settings ) : maybe_serialize( $settings );
 }
 
-/** Referenz aus dem Coupon-Titel: Mitgliedsnummer bzw. "ID<EasyVerein-ID>", sonst null. */
+/** Referenz aus dem Coupon-Titel ("SJN <Nr>" oder "HKC <Nr>", optional " Vorstand"): Mitgliedsnummer bzw. "ID<EV-ID>", sonst null. */
 function sjn_title_ref( $title ) {
-	return preg_match( '/^SJN (\S+)( Vorstand)?$/', trim( (string) $title ), $t ) ? $t[1] : null;
+	return preg_match( '/^(?:SJN|HKC) (\S+)( Vorstand)?$/', trim( (string) $title ), $t ) ? $t[1] : null;
+}
+
+/** Präfix des Coupon-Titels ("SJN" oder "HKC"), sonst ''. */
+function sjn_title_prefix( $title ) {
+	return preg_match( '/^(SJN|HKC) /', trim( (string) $title ), $t ) ? $t[1] : '';
+}
+
+/** Code normalisieren: Großbuchstaben, nur A–Z und 0–9. */
+function sjn_normalize_code( $code ) {
+	return preg_replace( '/[^A-Z0-9]/', '', strtoupper( (string) $code ) );
+}
+
+/** True, wenn der Coupon zu diesem Plugin gehört (persönlicher Code oder Test-Code). */
+function sjn_is_own_coupon( $title, $code ) {
+	return null !== sjn_title_ref( $title ) || SJN_TEST_CODE === $code;
 }
 
 /* ---------- 1) Sperre pro Formular ---------- */
 
+function sjn_redemptions_table() {
+	global $wpdb;
+	return $wpdb->prefix . 'hkc_sjn_redemptions';
+}
+
+/** Tabelle der Einlösungen anlegen (UNIQUE je Code und Formular). */
+function sjn_install_redemptions() {
+	global $wpdb;
+	require_once ABSPATH . 'wp-admin/includes/upgrade.php';
+	$table = sjn_redemptions_table();
+	dbDelta( "CREATE TABLE {$table} (
+		id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+		code varchar(64) NOT NULL,
+		form_id bigint(20) unsigned NOT NULL,
+		entry_id bigint(20) unsigned NOT NULL,
+		created_at datetime NOT NULL,
+		PRIMARY KEY  (id),
+		UNIQUE KEY code_form (code,form_id),
+		KEY entry_id (entry_id)
+	) {$wpdb->get_charset_collate()};" );
+}
+
 /** True, wenn der Code im selben Formular schon in einem zählenden Eintrag eingelöst wurde. */
 function sjn_code_already_used( $code, $form_id ) {
 	global $wpdb;
+	$table = sjn_redemptions_table();
+	if ( $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $table ) ) === $table
+		&& $wpdb->get_var( $wpdb->prepare( "SELECT id FROM {$table} WHERE code = %s AND form_id = %d", $code, (int) $form_id ) ) ) {
+		return true;
+	}
+	// Hauptprüfung über die Einträge (wie seit 1.3.0).
 	$like = '%' . $wpdb->esc_like( $code ) . '%';
 	$rows = $wpdb->get_results( $wpdb->prepare(
 		"SELECT payment_method, payment_status, response FROM {$wpdb->prefix}fluentform_submissions
@@ -143,46 +192,132 @@ add_filter( 'fluentform/validation_errors', function ( $errors, $form_data = arr
 		return $errors;
 	}
 	$codes = sjn_applied_coupons( $form_data );
-	if ( ! $codes ) {
+	$table = sjn_coupon_table();
+	if ( ! $codes || ! $table ) {
 		return $errors;
 	}
 	global $wpdb;
-	$table = sjn_coupon_table();
-	if ( ! $table ) {
-		return $errors;
-	}
 	foreach ( $codes as $code ) {
-		// Nur unsere Coupons prüfen (persönliche SJN-Codes und der Test-Code); andere Rabattcodes bleiben unberührt.
+		// Nur unsere Coupons prüfen (persönliche Codes und der Test-Code); andere Rabattcodes bleiben unberührt.
 		$coupon = $wpdb->get_row( $wpdb->prepare( "SELECT status, title FROM {$table} WHERE code = %s LIMIT 1", $code ) );
-		if ( ! $coupon || ( 0 !== strpos( (string) $coupon->title, 'SJN ' ) && SJN_TEST_CODE !== $code ) ) {
+		if ( ! $coupon || ! sjn_is_own_coupon( $coupon->title, $code ) ) {
 			continue;
 		}
 		if ( 'active' !== $coupon->status || sjn_code_already_used( $code, $form->id ) ) {
 			$errors['payment-coupon'] = array( SJN_USED_MESSAGE );
 			break;
 		}
+		// Kurzer Mutex gegen gleichzeitiges Absenden; nur setzen, wenn sonst alles gültig ist.
+		$mutex = 'hkc_sjn_mx_' . md5( $code . '|' . (int) $form->id );
+		if ( get_transient( $mutex ) ) {
+			$errors['payment-coupon'] = array( SJN_BUSY_MESSAGE );
+			break;
+		}
+		if ( empty( $errors ) ) {
+			set_transient( $mutex, 1, 30 );
+		}
 	}
 	return $errors;
 }, 10, 4 );
 
+/** Einlösung vermerken, wenn der Eintrag zählt (Rechnung bzw. ohne Zahlung sofort, PayPal erst bezahlt). */
+function sjn_record_redemption( $entry_id ) {
+	global $wpdb;
+	$entry = $wpdb->get_row( $wpdb->prepare(
+		"SELECT id, form_id, status, payment_method, payment_status, response FROM {$wpdb->prefix}fluentform_submissions WHERE id = %d",
+		(int) $entry_id
+	) );
+	if ( ! $entry || 'trashed' === $entry->status || ( 'paypal' === $entry->payment_method && 'paid' !== $entry->payment_status ) ) {
+		return;
+	}
+	$response = json_decode( $entry->response, true );
+	$table    = sjn_redemptions_table();
+	foreach ( is_array( $response ) ? sjn_applied_coupons( $response ) : array() as $code ) {
+		$wpdb->query( $wpdb->prepare(
+			"INSERT IGNORE INTO {$table} (code, form_id, entry_id, created_at) VALUES (%s, %d, %d, %s)",
+			$code, (int) $entry->form_id, (int) $entry->id, current_time( 'mysql' )
+		) );
+		delete_transient( 'hkc_sjn_mx_' . md5( $code . '|' . (int) $entry->form_id ) );
+	}
+}
+
+function sjn_forget_redemptions( $entry_ids ) {
+	global $wpdb;
+	foreach ( (array) $entry_ids as $id ) {
+		$wpdb->delete( sjn_redemptions_table(), array( 'entry_id' => (int) $id ), array( '%d' ) );
+	}
+}
+
+add_action( 'fluentform/submission_inserted', function ( $insert_id, $form_data = array(), $form = null ) {
+	sjn_record_redemption( $insert_id );
+}, 20, 3 );
+
+add_action( 'fluentform/after_payment_status_change', function ( $status, $submission = null ) {
+	if ( 'paid' === $status && is_object( $submission ) && ! empty( $submission->id ) ) {
+		sjn_record_redemption( $submission->id );
+	}
+}, 10, 2 );
+
+// Papierkorb bzw. Löschen gibt den Code für dieses Formular wieder frei; Wiederherstellen sperrt ihn erneut.
+add_action( 'fluentform/after_submission_status_update', function ( $entry_id, $status = '' ) {
+	if ( 'trashed' === $status ) {
+		sjn_forget_redemptions( array( $entry_id ) );
+	} else {
+		sjn_record_redemption( $entry_id );
+	}
+}, 10, 2 );
+add_action( 'fluentform/before_deleting_entries', function ( $entry_ids, $form_id = 0 ) {
+	sjn_forget_redemptions( $entry_ids );
+}, 10, 2 );
+add_action( 'fluentform/submission_deleted', function ( $entry_id ) {
+	sjn_forget_redemptions( array( $entry_id ) );
+}, 10, 1 );
+
+// Unbekannte Codes: deutsche Meldung statt der englischen Standardmeldung von FF Pro.
+add_filter( 'fluentform/coupon_general_failure_message', function ( $message, $form_id = 0 ) {
+	return SJN_UNKNOWN_MESSAGE;
+}, 10, 2 );
+
+/** Einfache Bremse je IP: höchstens $max Ereignisse pro Minute. */
+function sjn_ip_throttled( $bucket, $max ) {
+	$ip  = isset( $_SERVER['REMOTE_ADDR'] ) ? (string) $_SERVER['REMOTE_ADDR'] : '';
+	$key = 'hkc_sjn_rl_' . $bucket . '_' . md5( $ip );
+	$n   = (int) get_transient( $key );
+	if ( $n >= $max ) {
+		return true;
+	}
+	set_transient( $key, $n + 1, MINUTE_IN_SECONDS );
+	return false;
+}
+
 /**
  * Vorprüfung beim Einlösen: läuft vor dem AJAX-Handler von FF Pro (CouponController::validateCoupon, Priorität 10).
- * Ist es unser Coupon und im selben Formular schon eingelöst, gleich mit derselben Fehlerform wie FF antworten
- * (HTTP 423, {"message": …}; das Frontend liest responseJSON.message). Sonst nichts ausgeben, FF macht weiter.
+ * - normalisiert den Code und reicht ihn so an FF weiter,
+ * - legt für ein gültiges EV-Mitglied mit noch unbekanntem Code den Coupon sofort an,
+ * - lehnt im selben Formular schon eingelöste eigene Codes ab (HTTP 423, {"message": …}, wie FF).
  */
 function sjn_precheck_apply_coupon() {
-	$code    = isset( $_REQUEST['coupon'] ) ? sanitize_text_field( wp_unslash( $_REQUEST['coupon'] ) ) : '';
+	$raw     = isset( $_REQUEST['coupon'] ) ? sanitize_text_field( wp_unslash( $_REQUEST['coupon'] ) ) : '';
+	$code    = sjn_normalize_code( $raw );
 	$form_id = isset( $_REQUEST['form_id'] ) ? intval( $_REQUEST['form_id'] ) : 0;
 	$table   = sjn_coupon_table();
-	if ( '' === $code || ! $form_id || ! $table || strtoupper( $code ) !== $code ) {
+	if ( '' === $code || ! $form_id || ! $table ) {
 		return;
 	}
+	$_REQUEST['coupon'] = $code;
+	$_POST['coupon']    = $code;
 	global $wpdb;
 	$coupon = $wpdb->get_row( $wpdb->prepare( "SELECT status, title FROM {$table} WHERE code = %s LIMIT 1", $code ) );
-	if ( ! $coupon || ( 0 !== strpos( (string) $coupon->title, 'SJN ' ) && SJN_TEST_CODE !== $code ) ) {
-		return;
+	if ( ! $coupon ) {
+		if ( sjn_ip_throttled( 'unknown', 5 ) ) {
+			wp_send_json( array( 'message' => 'Zu viele Versuche. Bitte in einer Minute erneut versuchen.' ), 429 );
+		}
+		if ( ! sjn_create_coupon_from_ev( $code ) ) {
+			wp_send_json( array( 'message' => SJN_UNKNOWN_MESSAGE ), 423 );
+		}
+		return; // Coupon angelegt, FF prüft und löst ein.
 	}
-	if ( sjn_code_already_used( $code, $form_id ) ) {
+	if ( sjn_is_own_coupon( $coupon->title, $code ) && sjn_code_already_used( $code, $form_id ) ) {
 		wp_send_json( array( 'message' => SJN_USED_MESSAGE ), 423 );
 	}
 }
@@ -229,19 +364,16 @@ function sjn_ev_token() {
 	return $store ? (string) $store['token'] : '';
 }
 
-/** HTTP-Anfrage an EasyVerein; array( status, daten ) oder WP_Error. */
-function sjn_ev_request( $method, $path, $body = null, $token = null ) {
+/** Lesende HTTP-Anfrage (GET) an EasyVerein; array( status, daten ) oder WP_Error. Seit 2.2.0 schreibt das Plugin nichts nach EasyVerein. */
+function sjn_ev_request( $path, $token = null ) {
 	$args = array(
-		'method'  => $method,
+		'method'  => 'GET',
 		'timeout' => 15,
 		'headers' => array(
 			'Authorization' => 'Bearer ' . ( null === $token ? sjn_ev_token() : $token ),
 			'Content-Type'  => 'application/json',
 		),
 	);
-	if ( null !== $body ) {
-		$args['body'] = wp_json_encode( $body );
-	}
 	$response = wp_remote_request( SJN_EV_API . $path, $args );
 	if ( is_wp_error( $response ) ) {
 		return new WP_Error( 'sjn_ev', 'EasyVerein nicht erreichbar: ' . $response->get_error_message() );
@@ -257,7 +389,7 @@ function sjn_ev_get_all( $path ) {
 	$url   = $path;
 	$items = array();
 	for ( $page = 0; $url && $page < 50; $page++ ) {
-		$res = sjn_ev_request( 'GET', $url );
+		$res = sjn_ev_request( $url );
 		if ( is_wp_error( $res ) ) {
 			return $res;
 		}
@@ -283,7 +415,7 @@ function sjn_ev_get_all( $path ) {
 
 /** HTTP-Status einer kleinen Testabfrage mit diesem Token. */
 function sjn_ev_probe( $token ) {
-	$res = sjn_ev_request( 'GET', 'member-group?limit=1&query=' . rawurlencode( '{id}' ), null, $token );
+	$res = sjn_ev_request( 'member-group?limit=1&query=' . rawurlencode( '{id}' ), $token );
 	return is_wp_error( $res ) ? 0 : $res[0];
 }
 
@@ -296,7 +428,7 @@ function sjn_ev_maybe_refresh( $needed ) {
 	if ( ! $store || ( ! $needed && time() - (int) $store['since'] < SJN_TOKEN_MAX_AGE ) ) {
 		return '';
 	}
-	$res   = sjn_ev_request( 'GET', 'refresh-token', null, $store['token'] );
+	$res   = sjn_ev_request( 'refresh-token', $store['token'] );
 	$token = '';
 	if ( ! is_wp_error( $res ) && 200 === $res[0] && is_array( $res[1] ) ) {
 		foreach ( array( 'Bearer', 'token', 'key' ) as $k ) {
@@ -318,42 +450,13 @@ function sjn_ev_maybe_refresh( $needed ) {
 	return 'Token-Erneuerung fehlgeschlagen, bisheriger Token bleibt';
 }
 
-/** Zustand des EasyVerein-Felds "Gutscheincode": array( 'empty', feld-id|null ), 'belegt' oder WP_Error. */
-function sjn_ev_field_state( $member_id ) {
-	$res = sjn_ev_request( 'GET', 'member/' . (int) $member_id . '/custom-fields?limit=100&query=' . rawurlencode( '{id,value,customField{id}}' ) );
-	if ( is_wp_error( $res ) || 200 !== $res[0] || ! isset( $res[1]['results'] ) ) {
-		return new WP_Error( 'sjn_ev', 'Feld nicht lesbar' );
-	}
-	foreach ( (array) $res[1]['results'] as $cf ) {
-		if ( isset( $cf['customField']['id'] ) && (int) $cf['customField']['id'] === SJN_EV_FIELD_ID ) {
-			return '' !== trim( (string) ( $cf['value'] ?? '' ) ) ? 'belegt' : array( 'empty', $cf['id'] );
-		}
-	}
-	return array( 'empty', null );
-}
+/* ---------- 3) Abgleich mit EasyVerein (nur lesend) ---------- */
 
-/** Gutscheincode in das EasyVerein-Feld schreiben, aber nur, wenn es leer ist. true, 'belegt' oder Fehlertext. */
-function sjn_ev_write_code( $member_id, $code ) {
-	$state = sjn_ev_field_state( $member_id );
-	if ( is_wp_error( $state ) ) {
-		return $state->get_error_message();
-	}
-	if ( 'belegt' === $state ) {
-		return 'belegt';
-	}
-	$field_id = $state[1];
-	$res      = null === $field_id
-		? sjn_ev_request( 'POST', 'member/' . (int) $member_id . '/custom-fields', array( 'customField' => SJN_EV_FIELD_ID, 'value' => $code ) )
-		: sjn_ev_request( 'PATCH', 'member/' . (int) $member_id . '/custom-fields/' . (int) $field_id, array( 'value' => $code ) );
-	if ( is_wp_error( $res ) || $res[0] < 200 || $res[0] > 299 ) {
-		return 'Schreiben fehlgeschlagen';
-	}
-	return true;
-}
-
-/* ---------- 3) Nächtlicher Abgleich ---------- */
-
-/** Mitglieder aus EasyVerein: array( 'active' => [ref => id], 'resigned' => [ref => id], 'board' => [ref => true] ). */
+/**
+ * Mitglieder und Gutscheincodes aus EasyVerein.
+ * array( 'active' => [ref => ev-id], 'inactive' => [ref => ev-id], 'board' => [ref => true], 'codes' => [ref => code] )
+ * "inactive" sind Ausgetretene und Anträge; Codes sind normalisiert.
+ */
 function sjn_ev_members() {
 	$groups = sjn_ev_get_all( 'member-group?limit=100&query=' . rawurlencode( '{id,name}' ) );
 	if ( is_wp_error( $groups ) ) {
@@ -368,20 +471,28 @@ function sjn_ev_members() {
 	if ( null === $group_id ) {
 		return new WP_Error( 'sjn_ev', 'Gruppe "' . SJN_BOARD_GROUP . '" in EasyVerein nicht gefunden' );
 	}
-	$query   = '{id,membershipNumber,resignationDate,_isApplication,memberGroups{memberGroup{id}}}';
+	$query   = '{id,membershipNumber,resignationDate,_isApplication,memberGroups{memberGroup{id}},customFields{value,customField{id}}}';
 	$members = sjn_ev_get_all( 'member?limit=100&query=' . rawurlencode( $query ) );
 	if ( is_wp_error( $members ) ) {
 		return $members;
 	}
 	$today = wp_date( 'Y-m-d' );
-	$out   = array( 'active' => array(), 'resigned' => array(), 'board' => array() );
+	$out   = array( 'active' => array(), 'inactive' => array(), 'board' => array(), 'codes' => array() );
 	foreach ( $members as $m ) {
-		if ( ! empty( $m['_isApplication'] ) || empty( $m['id'] ) ) {
+		if ( empty( $m['id'] ) ) {
 			continue;
 		}
 		$ref = ! empty( $m['membershipNumber'] ) ? (string) $m['membershipNumber'] : 'ID' . $m['id'];
-		if ( ! empty( $m['resignationDate'] ) && substr( $m['resignationDate'], 0, 10 ) <= $today ) {
-			$out['resigned'][ $ref ] = (int) $m['id'];
+		foreach ( (array) ( $m['customFields'] ?? array() ) as $cf ) {
+			if ( isset( $cf['customField']['id'] ) && (int) $cf['customField']['id'] === SJN_EV_FIELD_ID ) {
+				$code = sjn_normalize_code( $cf['value'] ?? '' );
+				if ( '' !== $code ) {
+					$out['codes'][ $ref ] = $code;
+				}
+			}
+		}
+		if ( ! empty( $m['_isApplication'] ) || ( ! empty( $m['resignationDate'] ) && substr( $m['resignationDate'], 0, 10 ) <= $today ) ) {
+			$out['inactive'][ $ref ] = (int) $m['id'];
 			continue;
 		}
 		$out['active'][ $ref ] = (int) $m['id'];
@@ -394,18 +505,83 @@ function sjn_ev_members() {
 	return $out;
 }
 
-function sjn_new_code( $table ) {
-	global $wpdb;
-	for ( $try = 0; $try < 50; $try++ ) {
-		$code = 'SJN';
-		for ( $i = 0; $i < 6; $i++ ) {
-			$code .= SJN_CODE_ALPHABET[ random_int( 0, strlen( SJN_CODE_ALPHABET ) - 1 ) ];
-		}
-		if ( ! $wpdb->get_var( $wpdb->prepare( "SELECT id FROM {$table} WHERE code = %s", $code ) ) ) {
-			return $code;
-		}
+/** EV-Daten mit 5-Minuten-Cache; $fresh lädt neu (höchstens einmal je 5 Minuten). */
+function sjn_ev_members_cached( $fresh = false ) {
+	$data = get_transient( SJN_EV_CACHE );
+	if ( is_array( $data ) && ! $fresh ) {
+		return $data;
 	}
-	return '';
+	if ( $fresh && get_transient( SJN_EV_FRESH_LOCK ) ) {
+		return is_array( $data ) ? $data : null;
+	}
+	set_transient( SJN_EV_FRESH_LOCK, 1, 5 * MINUTE_IN_SECONDS );
+	$ev = sjn_ev_members();
+	if ( is_wp_error( $ev ) ) {
+		return is_array( $data ) ? $data : null;
+	}
+	set_transient( SJN_EV_CACHE, $ev, 5 * MINUTE_IN_SECONDS );
+	return $ev;
+}
+
+/** Erlaubte Formulare: Vorstand bzw. Mitglieder; nie leer. */
+function sjn_allowed_forms() {
+	$settings   = sjn_settings();
+	$paid_forms = sjn_paid_form_ids();
+	$board_ids  = array_values( array_intersect( $settings['event_forms'], $paid_forms ) );
+	$member_ids = array_values( array_intersect( $settings['member_forms'], $paid_forms ) );
+	return array(
+		'board'  => $board_ids ? array_map( 'strval', $board_ids ) : array( SJN_NO_FORM ),
+		'member' => $member_ids ? array_map( 'strval', $member_ids ) : array( SJN_NO_FORM ),
+		'amount' => $settings['amount'],
+	);
+}
+
+/** Coupon für ein Mitglied anlegen (Einstellungen eines bestehenden eigenen Coupons als Vorlage). */
+function sjn_insert_coupon( $table, $ref, $code, $is_board, $allowed ) {
+	global $wpdb;
+	$template = $wpdb->get_row( "SELECT * FROM {$table} WHERE (title LIKE 'SJN %' OR title LIKE 'HKC %') AND coupon_type = 'fixed' ORDER BY id ASC LIMIT 1", ARRAY_A );
+	if ( ! $template || $wpdb->get_var( $wpdb->prepare( "SELECT id FROM {$table} WHERE code = %s", $code ) ) ) {
+		return false;
+	}
+	list( $cs, $format ) = sjn_coupon_settings_decode( $template['settings'] );
+	$cs['allowed_form_ids'] = $is_board ? $allowed['board'] : $allowed['member'];
+	$now = current_time( 'mysql' );
+	$row = $template;
+	unset( $row['id'] );
+	$row['title']       = 'HKC ' . $ref . ( $is_board ? SJN_BOARD_SUFFIX : '' );
+	$row['code']        = $code;
+	$row['coupon_type'] = $is_board ? 'percent' : 'fixed';
+	$row['amount']      = $is_board ? 100 : $allowed['amount'];
+	$row['status']      = 'active';
+	$row['settings']    = sjn_coupon_settings_encode( $cs, $format );
+	$row['created_at']  = $now;
+	$row['updated_at']  = $now;
+	return false !== $wpdb->insert( $table, $row );
+}
+
+/** Beim Einlösen: unbekannten Code in EV suchen (Cache, sonst einmal frisch) und für ein aktives Mitglied anlegen. */
+function sjn_create_coupon_from_ev( $code ) {
+	$table = sjn_coupon_table();
+	if ( '' === sjn_ev_token() || ! $table ) {
+		return false;
+	}
+	foreach ( array( false, true ) as $fresh ) {
+		$ev = sjn_ev_members_cached( $fresh );
+		if ( ! is_array( $ev ) ) {
+			continue;
+		}
+		$refs = array_keys( $ev['codes'], $code, true );
+		if ( 1 !== count( $refs ) ) {
+			continue; // nicht gefunden oder bei mehreren Mitgliedern -> nicht anlegen
+		}
+		$ref = $refs[0];
+		if ( ! isset( $ev['active'][ $ref ] ) ) {
+			return false;
+		}
+		// Hat das Mitglied schon einen aktiven Coupon mit anderem Code, wird dieser beim nächsten Abgleich deaktiviert.
+		return sjn_insert_coupon( $table, $ref, $code, isset( $ev['board'][ $ref ] ), sjn_allowed_forms() );
+	}
+	return false;
 }
 
 function sjn_log( $ok, $message, $details = array() ) {
@@ -422,8 +598,8 @@ function sjn_log( $ok, $message, $details = array() ) {
 	update_option( SJN_LOG_OPTION, array_slice( $log, 0, 20 ), false );
 }
 
-/** Abgleich: Vorstand 100 %, Mitglieder fester Betrag, erlaubte Formulare, Kündigungen; neue Codes nur bei Schalter an oder $create_codes. */
-function sjn_sync_board( $create_codes = false ) {
+/** Abgleich (nachts automatisch, $manual = Klick „Jetzt abgleichen“). */
+function sjn_sync_board( $manual = false ) {
 	// Sperre gegen parallele Läufe (Cron und Klick), höchstens 10 Minuten.
 	if ( get_transient( SJN_SYNC_LOCK ) ) {
 		sjn_log( false, 'Abgleich läuft bereits – übersprungen' );
@@ -431,13 +607,13 @@ function sjn_sync_board( $create_codes = false ) {
 	}
 	set_transient( SJN_SYNC_LOCK, 1, 10 * MINUTE_IN_SECONDS );
 	try {
-		sjn_sync_board_run( true === $create_codes );
+		sjn_sync_board_run( true === $manual );
 	} finally {
 		delete_transient( SJN_SYNC_LOCK );
 	}
 }
 
-function sjn_sync_board_run( $create_codes ) {
+function sjn_sync_board_run( $manual ) {
 	if ( '' === sjn_ev_token() ) {
 		sjn_log( false, 'Kein Token (HKC_EASYVEREIN_TOKEN) eingetragen, Abgleich nicht aktiv' );
 		return;
@@ -456,62 +632,118 @@ function sjn_sync_board_run( $create_codes ) {
 		sjn_log( false, 'Unplausible Daten (' . count( $ev['board'] ) . ' Vorstand, ' . count( $ev['active'] ) . ' aktiv) – nichts geändert' );
 		return;
 	}
+	set_transient( SJN_EV_CACHE, $ev, 5 * MINUTE_IN_SECONDS );
 
 	global $wpdb;
-	$settings     = sjn_settings();
-	$paid_forms   = sjn_paid_form_ids();
-	$board_ids    = array_values( array_intersect( $settings['event_forms'], $paid_forms ) );
-	$board_allow  = $board_ids ? array_map( 'strval', $board_ids ) : array( SJN_NO_FORM );
-	$member_ids   = array_values( array_intersect( $settings['member_forms'], $paid_forms ) );
-	$member_allow = $member_ids ? array_map( 'strval', $member_ids ) : array( SJN_NO_FORM );
-
-	$coupons = $wpdb->get_results( "SELECT id, title, code, coupon_type, amount, status, settings FROM {$table} WHERE title LIKE 'SJN %'" );
-	$by_ref  = array();
+	$allowed = sjn_allowed_forms();
+	$coupons = $wpdb->get_results( "SELECT id, title, code, coupon_type, amount, status, settings FROM {$table} WHERE title LIKE 'SJN %' OR title LIKE 'HKC %'" );
+	$by_ref  = array();   // ref => [Coupons]
+	$by_code = array();   // code => Coupon
 	foreach ( (array) $coupons as $c ) {
 		$ref = sjn_title_ref( $c->title );
 		if ( null !== $ref ) {
-			$by_ref[ $ref ] = $c;
+			$by_ref[ $ref ][] = $c;
+			$by_code[ $c->code ] = $c;
 		}
 	}
+	$known_active = count( array_filter( (array) $coupons, function ( $c ) {
+		return 'active' === $c->status;
+	} ) );
 
-	// Gekündigte: zuerst zählen, bei zu vielen abbrechen.
-	$to_deactivate = array();
-	foreach ( $ev['resigned'] as $ref => $id ) {
-		if ( isset( $by_ref[ $ref ] ) && 'active' === $by_ref[ $ref ]->status && ! isset( $ev['active'][ $ref ] ) ) {
-			$to_deactivate[] = $by_ref[ $ref ];
-		}
+	// Doppelte Codes in EV (gleicher Code bei mehreren Mitgliedern) überspringen.
+	$counts = array_count_values( $ev['codes'] );
+	$dupes  = array_keys( array_filter( $counts, function ( $n ) {
+		return $n > 1;
+	} ) );
+
+	$to_create     = array(); // ref => code
+	$to_deactivate = array(); // Coupon-Objekte (Ausgetretene/Anträge)
+	$replaced      = array(); // ref => [alte Coupons], nur deaktivieren, wenn der neue Coupon da ist
+	$details       = array();
+	foreach ( $dupes as $d ) {
+		$details[] = 'doppelter Code in EasyVerein übersprungen';
 	}
-	$missing = array();
 	foreach ( $ev['active'] as $ref => $id ) {
-		if ( ! isset( $by_ref[ $ref ] ) ) {
-			$missing[ $ref ] = $id;
-		}
-	}
-	update_option( SJN_MISSING_OPTION, array_keys( $missing ), false );
-	$to_create = ( true === $create_codes || $settings['auto_codes'] ) ? $missing : array();
-	if ( count( $to_deactivate ) > SJN_MAX_DEACTIVATE || count( $to_create ) > SJN_MAX_NEW ) {
-		sjn_log( false, 'Zu viele Änderungen (' . count( $to_create ) . ' neue Codes, ' . count( $to_deactivate ) . ' Deaktivierungen) – nichts geändert' );
-		return;
-	}
-
-	$changed = array();
-	$now     = current_time( 'mysql' );
-	foreach ( $to_deactivate as $c ) {
-		$wpdb->update( $table, array( 'status' => 'inactive', 'updated_at' => $now ), array( 'id' => $c->id ) );
-		$changed[] = 'inaktiv: ' . $c->id;
-	}
-
-	// Typ, Betrag, Titel und erlaubte Formulare der Coupons aktiver Mitglieder angleichen.
-	foreach ( $ev['active'] as $ref => $id ) {
-		if ( ! isset( $by_ref[ $ref ] ) ) {
+		$code = $ev['codes'][ $ref ] ?? '';
+		if ( '' === $code || in_array( $code, $dupes, true ) ) {
 			continue;
 		}
-		$c        = $by_ref[ $ref ];
+		$has_current = false;
+		$old         = array();
+		foreach ( $by_ref[ $ref ] ?? array() as $c ) {
+			if ( $c->code === $code ) {
+				$has_current = true;
+			} elseif ( 'active' === $c->status ) {
+				$old[] = $c; // Code geändert: alter Coupon wird inaktiv, nie umgeschrieben
+			}
+		}
+		if ( $old ) {
+			$replaced[ $ref ] = $old;
+		}
+		if ( $has_current ) {
+			$to_deactivate = array_merge( $to_deactivate, $old );
+			unset( $replaced[ $ref ] );
+		} else {
+			if ( isset( $by_code[ $code ] ) ) {
+				$details[] = 'Code gehört bereits zu einem anderen Coupon: ' . $ref;
+			} else {
+				$to_create[ $ref ] = $code;
+			}
+		}
+	}
+	foreach ( $ev['inactive'] as $ref => $id ) {
+		if ( isset( $ev['active'][ $ref ] ) ) {
+			continue;
+		}
+		foreach ( $by_ref[ $ref ] ?? array() as $c ) {
+			if ( 'active' === $c->status ) {
+				$to_deactivate[] = $c;
+			}
+		}
+	}
+
+	// Sicherheitsgrenzen.
+	if ( count( $to_create ) > SJN_MAX_NEW && ! $manual ) {
+		sjn_log( false, count( $to_create ) . ' neue Codes – mehr als ' . SJN_MAX_NEW . ', bitte „Jetzt abgleichen“ klicken; nichts geändert' );
+		return;
+	}
+	$skip_deactivate = count( $ev['active'] ) < 0.9 * $known_active;
+	if ( $skip_deactivate ) {
+		$details[]     = 'EasyVerein lieferte weniger als 90 % der bekannten Aktiven – keine Deaktivierungen';
+		$to_deactivate = array();
+	}
+
+	$now     = current_time( 'mysql' );
+	$created = 0;
+	foreach ( $to_create as $ref => $code ) {
+		if ( sjn_insert_coupon( $table, $ref, $code, isset( $ev['board'][ $ref ] ), $allowed ) ) {
+			$created++;
+			$details[] = 'neu: ' . $ref;
+			if ( ! $skip_deactivate && isset( $replaced[ $ref ] ) ) {
+				$to_deactivate = array_merge( $to_deactivate, $replaced[ $ref ] );
+			}
+		} else {
+			$details[] = 'nicht angelegt: ' . $ref;
+		}
+	}
+	foreach ( $to_deactivate as $c ) {
+		$wpdb->update( $table, array( 'status' => 'inactive', 'updated_at' => $now ), array( 'id' => $c->id ) );
+		$details[] = 'inaktiv: ' . $c->id;
+	}
+
+	// Typ, Betrag, Titel und erlaubte Formulare der aktuellen Coupons aktiver Mitglieder angleichen.
+	$coupons = $wpdb->get_results( "SELECT id, title, code, coupon_type, amount, status, settings FROM {$table} WHERE (title LIKE 'SJN %' OR title LIKE 'HKC %') AND status = 'active'" );
+	foreach ( (array) $coupons as $c ) {
+		$ref = sjn_title_ref( $c->title );
+		if ( null === $ref || ! isset( $ev['active'][ $ref ] ) || ( $ev['codes'][ $ref ] ?? '' ) !== $c->code ) {
+			continue;
+		}
 		$is_board = isset( $ev['board'][ $ref ] );
+		$prefix   = sjn_title_prefix( $c->title );
 		list( $cs, $format ) = sjn_coupon_settings_decode( $c->settings );
 		$want = $is_board
-			? array( 'coupon_type' => 'percent', 'amount' => 100, 'title' => 'SJN ' . $ref . SJN_BOARD_SUFFIX, 'allow' => $board_allow )
-			: array( 'coupon_type' => 'fixed', 'amount' => $settings['amount'], 'title' => 'SJN ' . $ref, 'allow' => $member_allow );
+			? array( 'coupon_type' => 'percent', 'amount' => 100, 'title' => $prefix . ' ' . $ref . SJN_BOARD_SUFFIX, 'allow' => $allowed['board'] )
+			: array( 'coupon_type' => 'fixed', 'amount' => $allowed['amount'], 'title' => $prefix . ' ' . $ref, 'allow' => $allowed['member'] );
 		$have_allow = array_map( 'strval', (array) ( $cs['allowed_form_ids'] ?? array() ) );
 		sort( $have_allow );
 		$want_allow = $want['allow'];
@@ -527,60 +759,14 @@ function sjn_sync_board_run( $create_codes ) {
 			'settings'    => sjn_coupon_settings_encode( $cs, $format ),
 			'updated_at'  => $now,
 		), array( 'id' => $c->id ) );
-		$changed[] = 'angepasst: ' . $c->id;
+		$details[] = 'angepasst: ' . $c->id;
 	}
 
-	// Neue Mitglieder: Coupon anlegen (Einstellungen von einem bestehenden Coupon übernehmen) und Code nach EasyVerein schreiben.
-	$template = $wpdb->get_row( "SELECT * FROM {$table} WHERE title LIKE 'SJN %' AND coupon_type = 'fixed' ORDER BY id ASC LIMIT 1", ARRAY_A );
-	$pending  = get_option( SJN_PENDING_OPTION );
-	$pending  = is_array( $pending ) ? $pending : array();
-	foreach ( $to_create as $ref => $member_id ) {
-		// Nur anlegen, wenn das EasyVerein-Feld leer ist; ein vorhandener Wert wird nie überschrieben.
-		$state = sjn_ev_field_state( $member_id );
-		if ( is_wp_error( $state ) || 'belegt' === $state ) {
-			$changed[] = ( 'belegt' === $state ? 'EasyVerein-Feld schon belegt, kein neuer Code: ' : 'EasyVerein-Feld nicht lesbar: ' ) . $ref;
-			continue;
-		}
-		$code = $template ? sjn_new_code( $table ) : '';
-		if ( '' === $code ) {
-			$changed[] = 'kein Code erzeugt: ' . $ref;
-			continue;
-		}
-		list( $cs, $format ) = sjn_coupon_settings_decode( $template['settings'] );
-		$cs['allowed_form_ids'] = isset( $ev['board'][ $ref ] ) ? $board_allow : $member_allow;
-		$row = $template;
-		unset( $row['id'] );
-		$row['title']       = 'SJN ' . $ref . ( isset( $ev['board'][ $ref ] ) ? SJN_BOARD_SUFFIX : '' );
-		$row['code']        = $code;
-		$row['coupon_type'] = isset( $ev['board'][ $ref ] ) ? 'percent' : 'fixed';
-		$row['amount']      = isset( $ev['board'][ $ref ] ) ? 100 : $settings['amount'];
-		$row['status']      = 'active';
-		$row['settings']    = sjn_coupon_settings_encode( $cs, $format );
-		$row['created_at']  = $now;
-		$row['updated_at']  = $now;
-		if ( false === $wpdb->insert( $table, $row ) ) {
-			$changed[] = 'Coupon nicht angelegt: ' . $ref;
-			continue;
-		}
-		$pending[ $member_id ] = $code;
-		$changed[]             = 'neu: ' . $ref;
-	}
-
-	// EasyVerein-Feld schreiben (auch Nachholen früherer Fehlschläge), nur wenn Schreiben erlaubt ist.
-	foreach ( ( true === $create_codes || $settings['auto_codes'] ) ? $pending : array() as $member_id => $code ) {
-		$result = sjn_ev_write_code( $member_id, $code );
-		if ( true === $result || 'belegt' === $result ) {
-			unset( $pending[ $member_id ] );
-			$changed[] = true === $result ? 'EasyVerein: ' . $member_id : 'EasyVerein-Feld belegt, nicht überschrieben: ' . $member_id;
-		} else {
-			$changed[] = 'EasyVerein ' . $result . ': ' . $member_id;
-		}
-	}
-	update_option( SJN_PENDING_OPTION, $pending, false );
-
+	$without = count( array_diff_key( $ev['active'], $ev['codes'] ) );
+	update_option( SJN_MISSING_OPTION, array_keys( array_diff_key( $ev['active'], $ev['codes'] ) ), false );
 	$note = sjn_ev_maybe_refresh( ! empty( $GLOBALS['sjn_ev_refresh_needed'] ) );
-	$open = count( $missing ) - count( $to_create );
-	sjn_log( true, count( $ev['board'] ) . ' Vorstand, ' . count( $ev['active'] ) . ' aktive Mitglieder, ' . count( $to_create ) . ' neue Codes, ' . count( $to_deactivate ) . ' deaktiviert' . ( $open ? ', ' . $open . ' ohne Code (Vorschau)' : '' ) . ( $note ? ', ' . $note : '' ), $changed );
+	sjn_log( true, count( $ev['board'] ) . ' Vorstand, ' . count( $ev['active'] ) . ' aktive Mitglieder, ' . $created . ' neue Coupons, '
+		. ( $skip_deactivate ? 0 : count( $to_deactivate ) ) . ' deaktiviert, ' . $without . ' ohne Code in EasyVerein' . ( $note ? ', ' . $note : '' ), $details );
 }
 
 add_action( SJN_SYNC_HOOK, 'sjn_sync_board' );
@@ -624,6 +810,7 @@ add_action( 'init', function () {
 	if ( get_option( SJN_SYNC_VERSION ) !== SJN_PLUGIN_VERSION ) {
 		update_option( SJN_SYNC_VERSION, SJN_PLUGIN_VERSION, false );
 		sjn_migrate_200();
+		sjn_install_redemptions();
 		wp_schedule_single_event( time() + 10, SJN_SYNC_HOOK );
 	}
 } );
@@ -632,6 +819,7 @@ register_deactivation_hook( __FILE__, function () {
 	wp_clear_scheduled_hook( SJN_SYNC_HOOK );
 	delete_option( SJN_SYNC_VERSION );
 	delete_option( SJN_TOKEN_STORE );
+	delete_transient( SJN_EV_CACHE );
 } );
 
 /* ---------- 5) Einstellungsseite "HKC Gutscheine" ---------- */
@@ -649,18 +837,8 @@ add_action( 'admin_post_sjn_save_settings', function () {
 	$events = array_values( array_intersect( array_map( 'intval', (array) ( $_POST['event_forms'] ?? array() ) ), $paid ) );
 	$forms  = array_values( array_intersect( array_map( 'intval', (array) ( $_POST['member_forms'] ?? array() ) ), $paid ) );
 	$amount = isset( $_POST['amount'] ) ? (float) str_replace( ',', '.', sanitize_text_field( wp_unslash( $_POST['amount'] ) ) ) : 10;
-	update_option( SJN_SETTINGS_OPTION, array( 'event_forms' => $events, 'member_forms' => $forms, 'amount' => max( 0, $amount ), 'auto_codes' => ! empty( $_POST['auto_codes'] ) ), false );
+	update_option( SJN_SETTINGS_OPTION, array( 'event_forms' => $events, 'member_forms' => $forms, 'amount' => max( 0, $amount ) ), false );
 	wp_safe_redirect( admin_url( 'options-general.php?page=hkc-gutscheine&saved=1' ) );
-	exit;
-} );
-
-add_action( 'admin_post_sjn_create_codes', function () {
-	if ( ! current_user_can( 'manage_options' ) ) {
-		wp_die( 'Keine Berechtigung' );
-	}
-	check_admin_referer( 'sjn_create_codes' );
-	sjn_sync_board( true );
-	wp_safe_redirect( admin_url( 'options-general.php?page=hkc-gutscheine' ) );
 	exit;
 } );
 
@@ -669,7 +847,7 @@ add_action( 'admin_post_sjn_sync_board', function () {
 		wp_die( 'Keine Berechtigung' );
 	}
 	check_admin_referer( 'sjn_sync_board' );
-	sjn_sync_board();
+	sjn_sync_board( true );
 	wp_safe_redirect( admin_url( 'options-general.php?page=hkc-gutscheine' ) );
 	exit;
 } );
@@ -708,16 +886,11 @@ function sjn_settings_page() {
 	}
 	echo '</tbody></table>';
 	echo '<p><label>Rabatt für Mitglieder in €: <input type="text" name="amount" value="' . esc_attr( number_format( $settings['amount'], 2, ',', '' ) ) . '" size="6"></label></p>';
-	echo '<p><label><input type="checkbox" name="auto_codes" value="1"' . ( $settings['auto_codes'] ? ' checked' : '' ) . '> Neue Mitglieder automatisch mit Code versorgen (Coupon anlegen und Code in EasyVerein eintragen, nur in leere Felder)</label></p>';
 	submit_button( 'Speichern' );
 	echo '</form>';
 	$missing = get_option( SJN_MISSING_OPTION );
 	if ( is_array( $missing ) && $missing ) {
-		echo '<p>' . count( $missing ) . ' aktive Mitglieder ohne Code (Stand letzter Abgleich): Nr. ' . esc_html( implode( ', ', array_slice( $missing, 0, 50 ) ) ) . '</p>';
-		if ( ! $settings['auto_codes'] ) {
-			$curl = wp_nonce_url( admin_url( 'admin-post.php?action=sjn_create_codes' ), 'sjn_create_codes' );
-			echo '<p><a class="button button-primary" href="' . esc_url( $curl ) . '" onclick="return confirm(\'Codes jetzt anlegen und in EasyVerein eintragen?\')">Jetzt Codes vergeben</a></p>';
-		}
+		echo '<p>' . count( $missing ) . ' aktive Mitglieder ohne Code in EasyVerein (Stand letzter Abgleich; Codes vergibt das HKC Portal): Nr. ' . esc_html( implode( ', ', array_slice( $missing, 0, 50 ) ) ) . '</p>';
 	}
 	$url = wp_nonce_url( admin_url( 'admin-post.php?action=sjn_sync_board' ), 'sjn_sync_board' );
 	echo '<p><a class="button" href="' . esc_url( $url ) . '">Jetzt abgleichen</a></p>';
@@ -771,7 +944,7 @@ add_action( 'wp_footer', function () {
 		var busy = false, submitAfter = false, skipBlur = false;
 		if (!redeem || !submit) { return; }
 
-		function code() { return field.value.toUpperCase().replace(/\s+/g, ''); }
+		function code() { return field.value.toUpperCase().replace(/[^A-Z0-9]/g, ''); }
 		function isApplied(c) {
 			var hidden = form.querySelector('input[name="__ff_all_applied_coupons"]');
 			return !!hidden && hidden.value.indexOf('"' + c + '"') !== -1;
@@ -909,7 +1082,10 @@ function sjn_cleanup_easyverein() {
 	delete_option( 'hkc_sjn_ev_token' );
 }
 
-register_activation_hook( __FILE__, 'sjn_cleanup_easyverein' );
+register_activation_hook( __FILE__, function () {
+	sjn_cleanup_easyverein();
+	sjn_install_redemptions();
+} );
 
 // Auch beim Ersetzen über "Plugin hochladen" (ohne erneute Aktivierung) einmalig aufräumen.
 add_action( 'init', function () {
