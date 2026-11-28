@@ -2,7 +2,7 @@
 /**
  * Plugin Name: HKC San-Ju-Nen Gutschein
  * Description: Macht die persönlichen San-Ju-Nen-Gutscheincodes in Fluent Form 30 nur einmal einlösbar (Prüfung beim Absenden, danach wird der Coupon deaktiviert) und stellt nachts die Codes der Gruppe Vorstand aus EasyVerein auf 100 %. Wirkt nur auf Formular 30.
- * Version: 1.4.0
+ * Version: 1.4.1
  * Author: HKC Magdeburg-Barleben e.V.
  * Requires PHP: 7.0
  */
@@ -25,6 +25,11 @@
  * Vorstandsmitgliedern werden 100 % (Titelzusatz " Vorstand"), Coupons mit Zusatz von ehemaligen
  * Vorstandsmitgliedern wieder 10 € fest. Eingelöste (inaktive) Coupons bleiben unverändert.
  * Bei Fehlern oder unplausibler Gruppengröße wird nichts geändert.
+ * Seit 1.4.1: EasyVerein-Tokens laufen nach 30 Tagen ab. Das Plugin erneuert den Token beim
+ * Abgleich (wenn EasyVerein es verlangt oder er seit dem Eintragen älter als 14 Tage ist), prüft
+ * den neuen mit einer Testabfrage und merkt sich ihn erst dann in einer Option. Wird in
+ * wp-config.php ein anderer Token eingetragen, gilt wieder dieser. Der Website-Token sollte nur
+ * hier verwendet und beim Eintragen frisch erzeugt sein.
  *
  * Seit 1.2.0 schreibt das Plugin nichts mehr nach EasyVerein; Reste von 1.1.0
  * (Warteschlange, gespeicherter Token, stündlicher Cron) werden entfernt.
@@ -139,9 +144,78 @@ const SJN_DEFAULT_AMOUNT = 10;
 const SJN_SYNC_HOOK      = 'hkc_sjn_vorstand_sync';
 const SJN_SYNC_STATUS    = 'hkc_sjn_vorstand_sync_status';
 const SJN_SYNC_VERSION   = 'hkc_sjn_vorstand_sync_version';
+const SJN_TOKEN_STORE    = 'hkc_sjn_ev_token_store';
+const SJN_TOKEN_MAX_AGE  = 14 * DAY_IN_SECONDS;
+
+/** Token aus wp-config.php, Leerzeichen und ein vorangestelltes "Bearer" entfernt. */
+function sjn_ev_config_token() {
+	if ( ! defined( 'HKC_EASYVEREIN_TOKEN' ) || ! HKC_EASYVEREIN_TOKEN ) {
+		return '';
+	}
+	return trim( preg_replace( '/^\s*Bearer\s+/i', '', (string) HKC_EASYVEREIN_TOKEN ) );
+}
+
+/** Gespeicherter (erneuerter) Token, solange in wp-config.php derselbe Ausgangstoken steht. */
+function sjn_ev_store() {
+	$base  = sjn_ev_config_token();
+	$store = get_option( SJN_TOKEN_STORE );
+	if ( '' === $base ) {
+		return null;
+	}
+	if ( ! is_array( $store ) || ( $store['base'] ?? '' ) !== hash( 'sha256', $base ) ) {
+		$store = array( 'base' => hash( 'sha256', $base ), 'token' => $base, 'since' => time() );
+		update_option( SJN_TOKEN_STORE, $store, false );
+	}
+	return $store;
+}
 
 function sjn_ev_token() {
-	return ( defined( 'HKC_EASYVEREIN_TOKEN' ) && HKC_EASYVEREIN_TOKEN ) ? (string) HKC_EASYVEREIN_TOKEN : '';
+	$store = sjn_ev_store();
+	return $store ? (string) $store['token'] : '';
+}
+
+/** HTTP-Status einer kleinen Testabfrage mit diesem Token. */
+function sjn_ev_probe( $token ) {
+	$response = wp_remote_get( SJN_EV_API . 'member-group?limit=1&query=' . rawurlencode( '{id}' ), array(
+		'timeout' => 15,
+		'headers' => array( 'Authorization' => 'Bearer ' . $token ),
+	) );
+	return is_wp_error( $response ) ? 0 : (int) wp_remote_retrieve_response_code( $response );
+}
+
+/**
+ * Token bei EasyVerein erneuern, wenn verlangt oder seit dem Eintragen älter als 14 Tage.
+ * Der neue Token wird erst nach erfolgreicher Testabfrage gespeichert; Fehler brechen den Abgleich nicht ab.
+ */
+function sjn_ev_maybe_refresh( $needed ) {
+	$store = sjn_ev_store();
+	if ( ! $store || ( ! $needed && time() - (int) $store['since'] < SJN_TOKEN_MAX_AGE ) ) {
+		return '';
+	}
+	$response = wp_remote_get( SJN_EV_API . 'refresh-token', array(
+		'timeout' => 15,
+		'headers' => array( 'Authorization' => 'Bearer ' . $store['token'] ),
+	) );
+	$token = '';
+	if ( ! is_wp_error( $response ) && 200 === (int) wp_remote_retrieve_response_code( $response ) ) {
+		$data = json_decode( wp_remote_retrieve_body( $response ), true );
+		foreach ( array( 'Bearer', 'token', 'key' ) as $k ) {
+			if ( is_array( $data ) && ! empty( $data[ $k ] ) && is_string( $data[ $k ] ) ) {
+				$token = trim( $data[ $k ] );
+				break;
+			}
+		}
+	}
+	if ( preg_match( '/^[A-Za-z0-9]{20,}$/', $token ) && 200 === sjn_ev_probe( $token ) ) {
+		$store['token'] = $token;
+		$store['since'] = time();
+		update_option( SJN_TOKEN_STORE, $store, false );
+		return 'Token erneuert';
+	}
+	if ( 401 === sjn_ev_probe( $store['token'] ) ) {
+		return 'Token erneuern nötig – bitte neuen Token in wp-config.php eintragen';
+	}
+	return 'Token-Erneuerung fehlgeschlagen, bisheriger Token bleibt';
 }
 
 /** Alle Seiten einer EasyVerein-Liste lesen; WP_Error bei jedem Fehler. */
@@ -159,6 +233,9 @@ function sjn_ev_get_all( $path ) {
 		$code = (int) wp_remote_retrieve_response_code( $response );
 		if ( 200 !== $code ) {
 			return new WP_Error( 'sjn_ev', 'EasyVerein antwortet mit HTTP ' . $code );
+		}
+		if ( 'true' === strtolower( (string) wp_remote_retrieve_header( $response, 'tokenRefreshNeeded' ) ) ) {
+			$GLOBALS['sjn_ev_refresh_needed'] = true;
 		}
 		$data = json_decode( wp_remote_retrieve_body( $response ), true );
 		if ( ! is_array( $data ) || ! isset( $data['results'] ) || ! is_array( $data['results'] ) ) {
@@ -270,7 +347,8 @@ function sjn_sync_board() {
 			$changed[] = (int) $c->id;
 		}
 	}
-	sjn_sync_status( true, count( $refs ) . ' Vorstandsmitglieder, ' . count( $changed ) . ' Coupons geändert', $changed );
+	$note = sjn_ev_maybe_refresh( ! empty( $GLOBALS['sjn_ev_refresh_needed'] ) );
+	sjn_sync_status( true, count( $refs ) . ' Vorstandsmitglieder, ' . count( $changed ) . ' Coupons geändert' . ( $note ? ', ' . $note : '' ), $changed );
 }
 
 add_action( SJN_SYNC_HOOK, 'sjn_sync_board' );
@@ -285,8 +363,8 @@ function sjn_schedule_sync() {
 // Täglich planen und nach dem Aktivieren bzw. Ersetzen der Plugin-Datei einmal abgleichen.
 add_action( 'init', function () {
 	sjn_schedule_sync();
-	if ( get_option( SJN_SYNC_VERSION ) !== '1.4.0' ) {
-		update_option( SJN_SYNC_VERSION, '1.4.0', false );
+	if ( get_option( SJN_SYNC_VERSION ) !== '1.4.1' ) {
+		update_option( SJN_SYNC_VERSION, '1.4.1', false );
 		wp_schedule_single_event( time() + 10, SJN_SYNC_HOOK );
 	}
 } );
@@ -294,6 +372,7 @@ add_action( 'init', function () {
 register_deactivation_hook( __FILE__, function () {
 	wp_clear_scheduled_hook( SJN_SYNC_HOOK );
 	delete_option( SJN_SYNC_VERSION );
+	delete_option( SJN_TOKEN_STORE );
 } );
 
 // Button "Jetzt abgleichen" und letzter Lauf in der Plugin-Liste.
