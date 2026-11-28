@@ -2,7 +2,7 @@
 /**
  * Plugin Name: HKC San-Ju-Nen Gutschein
  * Description: Persönliche Mitglieder-Gutscheincodes für Fluent-Forms-Anmeldungen mit Bezahlung: Mitgliederrabatt je Formular zuschaltbar, Vorstand bei Veranstaltungen kostenfrei, jeder Code einmal pro Veranstaltung. Nächtlicher Abgleich mit EasyVerein.
- * Version: 2.0.0
+ * Version: 2.1.0
  * Author: HKC Magdeburg-Barleben e.V.
  * Requires PHP: 7.0
  */
@@ -23,6 +23,8 @@
  *    Sicherheitsgrenzen: je Lauf höchstens 20 neue Codes und 20 Deaktivierungen.
  *  - Token aus HKC_EASYVEREIN_TOKEN (wp-config.php), wird automatisch erneuert (seit 1.4.1).
  *  - Kostenlose Anmeldungen: Zahlungs-Platzhalter werden gefüllt, Smartcode {sjn_vorstand_hinweis} (seit 1.4.2/1.4.3).
+ *  - Seit 2.1.0: Das Gutscheinfeld schreibt groß und löst automatisch ein (auf jeder Seite, für alle Formulare mit
+ *    Haken); die Einstellungsseite warnt bei Formularen ohne Gutscheinfeld oder ohne Bezahlung.
  *
  * Später nachrüstbar, Betrag pro Formular: Fluent Forms rechnet serverseitig in
  * PaymentAction::applyDiscountCodes() mit $coupon->amount aus CouponModel::getValidCoupons() (FF Pro), ohne Filter.
@@ -33,7 +35,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-const SJN_PLUGIN_VERSION  = '2.0.0';
+const SJN_PLUGIN_VERSION  = '2.1.0';
 const SJN_LEGACY_FORM_ID  = 30;
 const SJN_USED_MESSAGE    = 'Dieser Gutscheincode wurde bereits eingelöst.';
 const SJN_SETTINGS_OPTION = 'hkc_sjn_settings';
@@ -678,21 +680,31 @@ function sjn_settings_page() {
 	}
 	global $wpdb;
 	$settings = sjn_settings();
-	$forms    = $wpdb->get_results( "SELECT id, title FROM {$wpdb->prefix}fluentform_forms WHERE has_payment = 1 ORDER BY id DESC" );
+	$forms    = $wpdb->get_results( "SELECT id, title, has_payment, form_fields FROM {$wpdb->prefix}fluentform_forms WHERE has_payment = 1 OR id IN (" . implode( ',', array_map( 'intval', array_merge( array( 0 ), $settings['event_forms'], $settings['member_forms'] ) ) ) . ") ORDER BY id DESC" );
 	$log      = get_option( SJN_LOG_OPTION );
 	echo '<div class="wrap"><h1>HKC Gutscheine</h1>';
 	if ( isset( $_GET['saved'] ) ) {
 		echo '<div class="notice notice-success"><p>Gespeichert. Die Coupons werden beim nächsten Abgleich angepasst.</p></div>';
 	}
+	echo '<div class="notice notice-info inline"><p><strong>Neue Veranstaltung mit Gutscheinen:</strong> 1. Formular wie gewohnt kopieren (z. B. vom letzten Lehrgang). 2. Im Formular-Editor das Feld „Gutschein“ (Coupon) unter die Ticket-Auswahl ziehen und speichern. 3. Hier „Veranstaltung“ und ggf. „Mitgliederrabatt“ anhaken, speichern, „Jetzt abgleichen“. Optional: In der Teilnehmer-Mail unter Gesamtbetrag den Platzhalter {sjn_vorstand_hinweis} einfügen (Auswahl „HKC Gutscheine“). Großschreibung und automatisches Einlösen des Codes laufen automatisch.</p></div>';
 	echo '<p>Der Vorstand ist bei allen Veranstaltungen kostenfrei. Mitglieder bekommen den Rabatt nur bei Formularen mit Haken „Mitgliederrabatt“, jeweils einmal pro Formular. Shop-Formulare ohne Haken lassen.</p>';
 	echo '<form method="post" action="' . esc_url( admin_url( 'admin-post.php' ) ) . '">';
 	wp_nonce_field( 'sjn_save_settings' );
 	echo '<input type="hidden" name="action" value="sjn_save_settings">';
-	echo '<table class="widefat striped" style="max-width:800px"><thead><tr><th>Veranstaltung (Vorstand frei)</th><th>Mitgliederrabatt</th><th>Formular</th></tr></thead><tbody>';
+	echo '<table class="widefat striped" style="max-width:1000px"><thead><tr><th>Veranstaltung (Vorstand frei)</th><th>Mitgliederrabatt</th><th>Formular</th><th>Hinweis</th></tr></thead><tbody>';
 	foreach ( (array) $forms as $f ) {
-		$ev = in_array( (int) $f->id, $settings['event_forms'], true ) ? ' checked' : '';
-		$mb = in_array( (int) $f->id, $settings['member_forms'], true ) ? ' checked' : '';
-		echo '<tr><td><input type="checkbox" name="event_forms[]" value="' . (int) $f->id . '"' . $ev . '></td><td><input type="checkbox" name="member_forms[]" value="' . (int) $f->id . '"' . $mb . '></td><td>' . esc_html( $f->title ) . ' (ID ' . (int) $f->id . ')</td></tr>';
+		$ev    = in_array( (int) $f->id, $settings['event_forms'], true ) ? ' checked' : '';
+		$mb    = in_array( (int) $f->id, $settings['member_forms'], true ) ? ' checked' : '';
+		$notes = array();
+		if ( $ev || $mb ) {
+			if ( empty( $f->has_payment ) ) {
+				$notes[] = '⚠ keine Bezahlung – Gutscheine wirken nicht';
+			}
+			if ( false === strpos( (string) $f->form_fields, '"payment_coupon"' ) ) {
+				$notes[] = '⚠ kein Gutscheinfeld – im Formular-Editor das Feld „Gutschein“ (Coupon) einfügen';
+			}
+		}
+		echo '<tr><td><input type="checkbox" name="event_forms[]" value="' . (int) $f->id . '"' . $ev . '></td><td><input type="checkbox" name="member_forms[]" value="' . (int) $f->id . '"' . $mb . '></td><td>' . esc_html( $f->title ) . ' (ID ' . (int) $f->id . ')</td><td>' . esc_html( implode( ' · ', $notes ) ) . '</td></tr>';
 	}
 	echo '</tbody></table>';
 	echo '<p><label>Rabatt für Mitglieder in €: <input type="text" name="amount" value="' . esc_attr( number_format( $settings['amount'], 2, ',', '' ) ) . '" size="6"></label></p>';
@@ -729,6 +741,112 @@ add_filter( 'plugin_row_meta', function ( $meta, $file ) {
 	$meta[] = '<a href="' . esc_url( wp_nonce_url( admin_url( 'admin-post.php?action=sjn_sync_board' ), 'sjn_sync_board' ) ) . '">Jetzt abgleichen</a>';
 	return $meta;
 }, 10, 2 );
+
+/* ---------- 5b) Gutscheinfeld im Browser: großschreiben, automatisch einlösen (seit 2.1.0) ---------- */
+
+add_action( 'wp_footer', function () {
+	if ( is_admin() ) {
+		return;
+	}
+	$settings = sjn_settings();
+	$ids      = array_values( array_unique( array_map( 'strval', array_merge( $settings['event_forms'], $settings['member_forms'] ) ) ) );
+	if ( ! $ids ) {
+		return;
+	}
+	?>
+<script>
+/* HKC Gutscheine: Gutscheinfeld großschreiben, beim Verlassen automatisch einlösen, nie mit uneingelöstem Code absenden */
+(function () {
+	if (window.hkcSjnCouponAuto) { return; }
+	window.hkcSjnCouponAuto = true;
+	var ids = <?php echo wp_json_encode( $ids ); ?>;
+
+	function setup(form) {
+		var id = String(form.getAttribute('data-form_id'));
+		var field = form.querySelector('input.ff_coupon_item, input[data-name="payment-coupon"]');
+		if (ids.indexOf(id) === -1 || !field || field.getAttribute('data-hkc-coupon')) { return; }
+		field.setAttribute('data-hkc-coupon', '1');
+		var redeem = field.parentNode.querySelector('.ff_input-group-text');
+		var submit = form.querySelector('button[type="submit"]');
+		var busy = false, submitAfter = false, skipBlur = false;
+		if (!redeem || !submit) { return; }
+
+		function code() { return field.value.toUpperCase().replace(/\s+/g, ''); }
+		function isApplied(c) {
+			var hidden = form.querySelector('input[name="__ff_all_applied_coupons"]');
+			return !!hidden && hidden.value.indexOf('"' + c + '"') !== -1;
+		}
+		function pending() { var c = code(); return c !== '' && !isApplied(c); }
+		function apply() {
+			if (busy || !pending()) { return; }
+			field.value = code();
+			redeem.click();
+		}
+
+		field.addEventListener('input', function () {
+			var pos = field.selectionStart;
+			field.value = code();
+			field.setSelectionRange(pos, pos);
+		});
+		redeem.addEventListener('mousedown', function () { skipBlur = true; });
+		redeem.addEventListener('click', function () {
+			skipBlur = false;
+			busy = pending();
+			if (busy) { setTimeout(function () { busy = false; }, 10000); }
+		});
+		field.addEventListener('blur', function () {
+			if (skipBlur) { skipBlur = false; return; }
+			apply();
+		});
+		field.addEventListener('keydown', function (e) {
+			if (e.key === 'Enter') { e.preventDefault(); apply(); }
+		});
+		submit.addEventListener('click', function (e) {
+			if (!busy && !pending()) { return; }
+			e.preventDefault();
+			e.stopImmediatePropagation();
+			submitAfter = true;
+			apply();
+		}, true);
+		jQuery(document).ajaxComplete(function (e, xhr, settings) {
+			var data = String(settings.data || '');
+			if (data.indexOf('fluentform_apply_coupon') === -1 || !new RegExp('(^|&)form_id=' + id + '(&|$)').test(data)) { return; }
+			busy = false;
+			var go = submitAfter && xhr.status === 200;
+			submitAfter = false;
+			if (go) { setTimeout(function () { submit.click(); }, 300); }
+		});
+	}
+
+	function init() {
+		if (!window.jQuery) { return; }
+		// Seiten mit eigenem Gutschein-Skript (San-Ju-Nen bis zur Umstellung) nicht doppelt ausstatten.
+		var scripts = document.getElementsByTagName('script');
+		for (var i = 0; i < scripts.length; i++) {
+			if (scripts[i].textContent.indexOf('Gutscheinfeld' + ': großschreiben') !== -1) { return; }
+		}
+		var forms = document.querySelectorAll('form.frm-fluent-form');
+		for (var j = 0; j < forms.length; j++) { setup(forms[j]); }
+		// Button "Weitere Person anmelden" (Link "?weitere=1"): leeres Formular, direkt zum Formular springen.
+		var url = new URL(window.location.href);
+		if (url.searchParams.has('weitere')) {
+			url.searchParams.delete('weitere');
+			history.replaceState(null, '', url.pathname + url.search);
+			window.addEventListener('load', function () {
+				setTimeout(function () {
+					for (var k = 0; k < forms.length; k++) {
+						if (ids.indexOf(String(forms[k].getAttribute('data-form_id'))) !== -1) { forms[k].scrollIntoView({ block: 'start' }); break; }
+					}
+				}, 300);
+			});
+		}
+	}
+
+	if (document.readyState === 'loading') { document.addEventListener('DOMContentLoaded', init); } else { init(); }
+})();
+</script>
+	<?php
+}, 99 );
 
 /* ---------- 6) Kostenlose Anmeldungen: Platzhalter (seit 1.4.2/1.4.3) ---------- */
 
