@@ -1,0 +1,21 @@
+# Zugangsdaten – niemals committen
+.env
+.env.*
+*.token
+.easyverein-token*
+wp-config.php
+*.key
+*.pem
+
+# Personenbezogene Daten und gültige Gutscheincodes (bleiben lokal)
+*.csv
+coupons*.json
+vor_*_live_*.json
+testkopie_coupons*.json
+
+# Kommerzielle Plugins / Build-Artefakte
+fluentformpro*.zip
+*.zip
+__pycache__/
+*.pyc
+.DS_Store
