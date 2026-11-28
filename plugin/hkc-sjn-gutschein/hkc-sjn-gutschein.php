@@ -2,7 +2,7 @@
 /**
  * Plugin Name: HKC San-Ju-Nen Gutschein
  * Description: Macht die persönlichen San-Ju-Nen-Gutscheincodes in Fluent Form 30 nur einmal einlösbar (Prüfung beim Absenden, danach wird der Coupon deaktiviert) und stellt nachts die Codes der Gruppe Vorstand aus EasyVerein auf 100 %. Wirkt nur auf Formular 30.
- * Version: 1.4.1
+ * Version: 1.4.2
  * Author: HKC Magdeburg-Barleben e.V.
  * Requires PHP: 7.0
  */
@@ -30,6 +30,9 @@
  * den neuen mit einer Testabfrage und merkt sich ihn erst dann in einer Option. Wird in
  * wp-config.php ein anderer Token eingetragen, gilt wieder dieser. Der Website-Token sollte nur
  * hier verwendet und beim Eintragen frisch erzeugt sein.
+ * Seit 1.4.2: Bei kostenlosen Anmeldungen (Gutschein eingelöst, keine Zahlung, z. B. Vorstand)
+ * füllt das Plugin die leeren Platzhalter {payment.summary}, {payment.payment_total} und
+ * {payment.payment_method} in Bestätigung und Mail mit einem zweisprachigen Text.
  *
  * Seit 1.2.0 schreibt das Plugin nichts mehr nach EasyVerein; Reste von 1.1.0
  * (Warteschlange, gespeicherter Token, stündlicher Cron) werden entfernt.
@@ -398,6 +401,33 @@ add_action( 'admin_post_sjn_sync_board', function () {
 	wp_safe_redirect( admin_url( 'plugins.php' ) );
 	exit;
 } );
+
+/* ---------- Kostenlose Anmeldungen: Zahlungs-Platzhalter füllen (seit 1.4.2) ---------- */
+
+const SJN_FREE_TOTAL  = '0,00 € (kostenfrei / free of charge)';
+const SJN_FREE_METHOD = 'keine Zahlung nötig / no payment required';
+
+add_filter( 'fluentform/payment_smartcode', function ( $value, $property = '', $parser = null ) {
+	if ( '' !== trim( wp_strip_all_tags( (string) $value ) ) || ! in_array( $property, array( 'summary', 'payment_total', 'payment_method' ), true ) ) {
+		return $value;
+	}
+	$form  = is_callable( array( $parser, 'getForm' ) ) ? $parser::getForm() : null;
+	$entry = is_callable( array( $parser, 'getEntry' ) ) ? $parser::getEntry() : null;
+	if ( ! is_object( $form ) || ! is_object( $entry ) || (int) $form->id !== SJN_FORM_ID || ! empty( $entry->payment_total ) ) {
+		return $value;
+	}
+	$response = is_string( $entry->response ) ? json_decode( $entry->response, true ) : (array) $entry->response;
+	if ( ! is_array( $response ) || ! sjn_applied_coupons( $response ) ) {
+		return $value;
+	}
+	if ( 'payment_method' === $property ) {
+		return esc_html( SJN_FREE_METHOD );
+	}
+	if ( 'summary' === $property && ! empty( $response['payment_input'] ) && is_string( $response['payment_input'] ) ) {
+		return esc_html( $response['payment_input'] ) . ': ' . esc_html( SJN_FREE_TOTAL );
+	}
+	return esc_html( SJN_FREE_TOTAL );
+}, 20, 3 );
 
 /* ---------- Aufräumen der EasyVerein-Anbindung aus 1.1.0 ---------- */
 
