@@ -2,17 +2,22 @@
 /**
  * Plugin Name: HKC San-Ju-Nen Gutschein
  * Description: Macht die persönlichen San-Ju-Nen-Gutscheincodes in Fluent Form 30 nur einmal einlösbar (Prüfung beim Absenden, danach wird der Coupon deaktiviert). Wirkt nur auf Formular 30.
- * Version: 1.2.0
+ * Version: 1.3.0
  * Author: HKC Magdeburg-Barleben e.V.
  * Requires PHP: 7.0
  */
 
 /*
  * Einmal-Sperre
- *  - Beim Absenden: ist ein eingelöster Code inaktiv oder schon in einer früheren
- *    Anmeldung von Formular 30 benutzt -> Fehlermeldung, kein Eintrag.
+ *  - Beim Absenden: ist ein eingelöster Code inaktiv oder schon in einer bezahlten oder
+ *    per Rechnung gestellten Anmeldung von Formular 30 eingelöst -> Fehlermeldung, kein Eintrag.
  *  - Nach dem Speichern: verwendete Codes in der Coupon-Tabelle auf "inactive".
  *  Eingelöste Codes schickt das Frontend als JSON-Array im Feld "__ff_all_applied_coupons".
+ *
+ * Seit 1.3.0 sperrt ein Eintrag den Code nur, wenn der Code darin wirklich eingelöst wurde
+ * und der Eintrag zählt: bezahlt oder per Rechnung. Abgebrochene PayPal-Versuche und nur
+ * eingetippte Codes geben den Code frei. Fluent Forms löst das Speichern-Ereignis bei PayPal
+ * erst nach der Zahlung aus, der Coupon wird dort also erst dann deaktiviert.
  *
  * Seit 1.2.0 schreibt das Plugin nichts mehr nach EasyVerein; Reste von 1.1.0
  * (Warteschlange, gespeicherter Token, stündlicher Cron) werden entfernt.
@@ -46,16 +51,26 @@ function sjn_coupon_table() {
 	return $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $table ) ) === $table ? $table : null;
 }
 
-/** True, wenn der Code schon in einer gespeicherten Anmeldung von Formular 30 steckt. */
+/** True, wenn der Code in einer zählenden Anmeldung von Formular 30 eingelöst wurde. */
 function sjn_code_already_used( $code ) {
 	global $wpdb;
-	$like = '%' . $wpdb->esc_like( '"' . $code . '"' ) . '%';
-	return (bool) $wpdb->get_var( $wpdb->prepare(
-		"SELECT id FROM {$wpdb->prefix}fluentform_submissions
-		 WHERE form_id = %d AND status != 'trashed' AND response LIKE %s LIMIT 1",
+	$like = '%' . $wpdb->esc_like( $code ) . '%';
+	$rows = $wpdb->get_results( $wpdb->prepare(
+		"SELECT payment_method, payment_status, response FROM {$wpdb->prefix}fluentform_submissions
+		 WHERE form_id = %d AND status != 'trashed' AND response LIKE %s",
 		SJN_FORM_ID,
 		$like
 	) );
+	foreach ( $rows as $row ) {
+		if ( 'paypal' === $row->payment_method && 'paid' !== $row->payment_status ) {
+			continue;
+		}
+		$response = json_decode( $row->response, true );
+		if ( is_array( $response ) && in_array( $code, sjn_applied_coupons( $response ), true ) ) {
+			return true;
+		}
+	}
+	return false;
 }
 
 // 1) Prüfung beim Absenden.
