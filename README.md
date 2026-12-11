@@ -9,7 +9,7 @@ Gutscheincodes für Vereinsmitglieder aus EasyVerein.
 
 | Ordner | Was liegt dort |
 |---|---|
-| `plugin/hkc-sjn-gutschein/` | WordPress-Plugin „HKC San-Ju-Nen Gutschein“, live **2.2.0**, vorbereitet **2.4.0** (Datenquelle EasyVerein/HKCBase umschaltbar, Zugänge auf der Einstellungsseite). Jede Version 1.0.0–2.2.0 ist ein eigener Commit mit Tag `plugin-vX.Y.Z`. |
+| `plugin/hkc-sjn-gutschein/` | WordPress-Plugin „HKC San-Ju-Nen Gutschein“, live **2.2.0**, vorbereitet **2.5.0** (Datenquelle EasyVerein/HKCBase umschaltbar, Zugänge und Reiter auf der Einstellungsseite). Jede Version 1.0.0–2.2.0 ist ein eigener Commit mit Tag `plugin-vX.Y.Z`. |
 | `doku/` | Dokumentation der Anmeldeseite, Änderungsprotokolle (04.11., 10.11., 11.11., 20.11.2026), Übergabe-Notizen, Screenshot |
 | `skripte/` | Python-Skripte für EasyVerein (Mitglieder lesen, Codes erzeugen/erweitern/eintragen) |
 | `werkzeuge/` | Hilfsdateien: Gutscheinfeld-Automatik (JS), Einmal-Plugin, Kalenderdatei, Mail-Umleitung der Testkopie |
