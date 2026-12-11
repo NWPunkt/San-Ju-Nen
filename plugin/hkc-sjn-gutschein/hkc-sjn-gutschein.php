@@ -2,7 +2,7 @@
 /**
  * Plugin Name: HKC San-Ju-Nen Gutschein
  * Description: Persönliche Mitglieder-Gutscheincodes für Fluent-Forms-Anmeldungen mit Bezahlung: Mitgliederrabatt je Formular zuschaltbar, Vorstand bei Veranstaltungen kostenfrei, jeder Code einmal pro Veranstaltung. Codes kommen aus EasyVerein oder HKCBase (umschaltbar; erzeugt vom HKC Portal), die Website liest nur.
- * Version: 2.4.0
+ * Version: 2.5.0
  * Author: HKC Magdeburg-Barleben e.V.
  * Requires PHP: 7.0
  */
@@ -41,6 +41,8 @@
  * Seit 2.4.0: Zugänge (EasyVerein-Token, HKCBase-Adresse und -Token) auf der Einstellungsseite eintragbar (Option
  * hkc_sjn_credentials, Tokens nie angezeigt), mit „Verbindung testen“ je Quelle. Konstanten in wp-config.php haben Vorrang.
  *
+ * Seit 2.5.0: Einstellungsseite mit Reitern (Übersicht, Veranstaltungen, Abgleich & Protokoll, Datenquelle, Zugänge).
+ *
  * Später nachrüstbar, Betrag pro Formular: Fluent Forms rechnet serverseitig in
  * PaymentAction::applyDiscountCodes() mit $coupon->amount aus CouponModel::getValidCoupons() (FF Pro), ohne Filter.
  * Ein eigener Betrag pro Formular bräuchte einen Eingriff dort und in der AJAX-Antwort von fluentform_apply_coupon (FF Pro).
@@ -50,7 +52,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-const SJN_PLUGIN_VERSION  = '2.4.0';
+const SJN_PLUGIN_VERSION  = '2.5.0';
 const SJN_LEGACY_FORM_ID  = 30;
 const SJN_USED_MESSAGE    = 'Dieser Gutscheincode wurde bereits eingelöst.';
 const SJN_SETTINGS_OPTION = 'hkc_sjn_settings';
@@ -1193,7 +1195,7 @@ add_action( 'admin_post_sjn_save_settings', function () {
 	$forms  = array_values( array_intersect( array_map( 'intval', (array) ( $_POST['member_forms'] ?? array() ) ), $paid ) );
 	$amount = isset( $_POST['amount'] ) ? (float) str_replace( ',', '.', sanitize_text_field( wp_unslash( $_POST['amount'] ) ) ) : 10;
 	update_option( SJN_SETTINGS_OPTION, array( 'event_forms' => $events, 'member_forms' => $forms, 'amount' => max( 0, $amount ) ), false );
-	wp_safe_redirect( admin_url( 'options-general.php?page=hkc-gutscheine&saved=1' ) );
+	wp_safe_redirect( sjn_admin_url( 'veranstaltungen', array( 'saved' => 1 ) ) );
 	exit;
 } );
 
@@ -1203,7 +1205,8 @@ add_action( 'admin_post_sjn_sync_board', function () {
 	}
 	check_admin_referer( 'sjn_sync_board' );
 	sjn_sync_board( true );
-	wp_safe_redirect( admin_url( 'options-general.php?page=hkc-gutscheine' ) );
+	$back = isset( $_GET['back'] ) ? sanitize_key( $_GET['back'] ) : 'abgleich';
+	wp_safe_redirect( sjn_admin_url( $back ) );
 	exit;
 } );
 
@@ -1215,11 +1218,11 @@ add_action( 'admin_post_sjn_save_source', function () {
 	$want = isset( $_POST['source'] ) && SJN_SOURCE_HB === $_POST['source'] ? SJN_SOURCE_HB : SJN_SOURCE_EV;
 	$old  = sjn_source();
 	if ( $want === $old ) {
-		wp_safe_redirect( admin_url( 'options-general.php?page=hkc-gutscheine' ) );
+		wp_safe_redirect( sjn_admin_url( 'datenquelle' ) );
 		exit;
 	}
 	if ( ! sjn_source_ready( $want ) ) {
-		wp_safe_redirect( admin_url( 'options-general.php?page=hkc-gutscheine&source_error=1' ) );
+		wp_safe_redirect( sjn_admin_url( 'datenquelle', array( 'source_error' => 1 ) ) );
 		exit;
 	}
 	update_option( SJN_SOURCE_OPTION, $want, false );
@@ -1227,7 +1230,7 @@ add_action( 'admin_post_sjn_save_source', function () {
 	delete_transient( SJN_EV_FRESH_LOCK );
 	$user = wp_get_current_user();
 	sjn_log( true, 'Datenquelle gewechselt: ' . sjn_source_label( $old ) . ' → ' . sjn_source_label( $want ) . ' (von ' . $user->user_login . ')' );
-	wp_safe_redirect( admin_url( 'options-general.php?page=hkc-gutscheine&source_saved=1' ) );
+	wp_safe_redirect( sjn_admin_url( 'datenquelle', array( 'source_saved' => 1 ) ) );
 	exit;
 } );
 
@@ -1237,7 +1240,7 @@ add_action( 'admin_post_sjn_compare_sources', function () {
 	}
 	check_admin_referer( 'sjn_compare_sources' );
 	sjn_compare_sources();
-	wp_safe_redirect( admin_url( 'options-general.php?page=hkc-gutscheine#sjn-quelle' ) );
+	wp_safe_redirect( sjn_admin_url( 'datenquelle' ) );
 	exit;
 } );
 
@@ -1290,7 +1293,7 @@ add_action( 'admin_post_sjn_save_credentials', function () {
 	update_option( SJN_CREDENTIALS, $c, false );
 	delete_transient( SJN_EV_CACHE );
 	set_transient( 'hkc_sjn_notice_' . get_current_user_id(), $errors ? array( 'error', implode( '. ', $errors ) ) : array( 'success', 'Zugänge gespeichert. Mit „Verbindung testen“ prüfen.' ), 300 );
-	wp_safe_redirect( admin_url( 'options-general.php?page=hkc-gutscheine#sjn-zugaenge' ) );
+	wp_safe_redirect( sjn_admin_url( 'zugaenge' ) );
 	exit;
 } );
 
@@ -1316,13 +1319,13 @@ add_action( 'admin_post_sjn_test_source', function () {
 	$src = isset( $_GET['source'] ) && SJN_SOURCE_HB === $_GET['source'] ? SJN_SOURCE_HB : SJN_SOURCE_EV;
 	list( $ok, $text ) = sjn_test_source( $src );
 	set_transient( 'hkc_sjn_notice_' . get_current_user_id(), array( $ok ? 'success' : 'error', $text ), 300 );
-	wp_safe_redirect( admin_url( 'options-general.php?page=hkc-gutscheine#sjn-zugaenge' ) );
+	wp_safe_redirect( sjn_admin_url( 'zugaenge' ) );
 	exit;
 } );
 
 /** Bereich „Zugänge“: Tokens und Adresse, Werte aus wp-config.php haben Vorrang. */
 function sjn_credentials_section() {
-	echo '<h2 id="sjn-zugaenge">Zugänge</h2>';
+	echo '<h2>Zugänge</h2>';
 	$notice = get_transient( 'hkc_sjn_notice_' . get_current_user_id() );
 	if ( is_array( $notice ) ) {
 		delete_transient( 'hkc_sjn_notice_' . get_current_user_id() );
@@ -1333,9 +1336,9 @@ function sjn_credentials_section() {
 	wp_nonce_field( 'sjn_save_credentials' );
 	echo '<input type="hidden" name="action" value="sjn_save_credentials"><table class="form-table" role="presentation">';
 	$test = function ( $src ) {
-		return ' <a class="button" href="' . esc_url( wp_nonce_url( admin_url( 'admin-post.php?action=sjn_test_source&source=' . $src ), 'sjn_test_source' ) ) . '">Verbindung testen</a>';
+		return '<a class="button" href="' . esc_url( wp_nonce_url( admin_url( 'admin-post.php?action=sjn_test_source&source=' . $src ), 'sjn_test_source' ) ) . '">Verbindung testen</a>';
 	};
-	$row = function ( $label, $name, $const, $current, $is_secret, $delete ) {
+	$row = function ( $label, $name, $const, $current, $is_secret, $delete, $src = '' ) use ( $test ) {
 		echo '<tr><th scope="row"><label for="sjn-' . esc_attr( $name ) . '">' . esc_html( $label ) . '</label></th><td>';
 		if ( sjn_from_config( $const ) ) {
 			echo '<em>steht in wp-config.php (' . esc_html( $const ) . ') und hat Vorrang' . ( $is_secret ? ': ' . esc_html( sjn_mask( $current ) ) : ': ' . esc_html( $current ) ) . '</em>';
@@ -1347,14 +1350,16 @@ function sjn_credentials_section() {
 		} else {
 			echo '<input type="url" id="sjn-' . esc_attr( $name ) . '" name="' . esc_attr( $name ) . '" value="' . esc_attr( $current ) . '" class="regular-text" placeholder="https://base.hkc-magdeburg.de">';
 		}
+		if ( '' !== $src ) {
+			echo '<p>' . $test( $src ) . '</p>';
+		}
 		echo '</td></tr>';
 	};
-	$row( 'EasyVerein-Token (nur lesen)', 'ev_token', 'HKC_EASYVEREIN_TOKEN', sjn_ev_config_token(), true, 'ev_delete' );
+	$row( 'EasyVerein-Token (nur lesen)', 'ev_token', 'HKC_EASYVEREIN_TOKEN', sjn_ev_config_token(), true, 'ev_delete', SJN_SOURCE_EV );
 	$row( 'HKCBase-Adresse', 'hb_url', 'HKC_HKCBASE_URL', sjn_credential( 'hb_url', 'HKC_HKCBASE_URL' ), false, '' );
-	$row( 'HKCBase-Token', 'hb_token', 'HKC_HKCBASE_TOKEN', sjn_hb_config_token(), true, 'hb_delete' );
+	$row( 'HKCBase-Token', 'hb_token', 'HKC_HKCBASE_TOKEN', sjn_hb_config_token(), true, 'hb_delete', SJN_SOURCE_HB );
 	echo '</table>';
-	submit_button( 'Zugänge speichern', 'secondary', 'submit', false );
-	echo $test( SJN_SOURCE_EV ) . ' <span style="margin:0 4px">EasyVerein</span>' . $test( SJN_SOURCE_HB ) . ' <span style="margin:0 4px">HKCBase</span>';
+	submit_button( 'Zugänge speichern', 'primary', 'submit', false );
 	echo '<p class="description">HKCBase-Token: in HKCBase unter Integrationen › API-Zugänge, von einem Benutzer mit „Mitglieder: Lesen“ ohne Gruppen-Einschränkung.</p>';
 	echo '</form>';
 }
@@ -1362,7 +1367,7 @@ function sjn_credentials_section() {
 /** Bereich „Datenquelle“ der Einstellungsseite. */
 function sjn_source_section() {
 	$current = sjn_source();
-	echo '<h2 id="sjn-quelle">Datenquelle für Mitglieder und Codes</h2>';
+	echo '<h2>Datenquelle für Mitglieder und Codes</h2>';
 	if ( isset( $_GET['source_saved'] ) ) {
 		echo '<div class="notice notice-success inline"><p>Datenquelle gewechselt. Wirkt sofort beim Einlösen unbekannter Codes; die Coupons werden beim nächsten Abgleich angepasst („Jetzt abgleichen“).</p></div>';
 	}
@@ -1420,20 +1425,107 @@ function sjn_source_section() {
 	}
 }
 
+/** Adresse eines Reiters der Einstellungsseite. */
+function sjn_admin_url( $tab = 'uebersicht', $args = array() ) {
+	$tabs = sjn_admin_tabs();
+	$tab  = isset( $tabs[ $tab ] ) ? $tab : 'uebersicht';
+	return add_query_arg( array_merge( array( 'page' => 'hkc-gutscheine', 'tab' => $tab ), $args ), admin_url( 'options-general.php' ) );
+}
+
+function sjn_admin_tabs() {
+	return array(
+		'uebersicht'      => 'Übersicht',
+		'veranstaltungen' => 'Veranstaltungen',
+		'abgleich'        => 'Abgleich & Protokoll',
+		'datenquelle'     => 'Datenquelle',
+		'zugaenge'        => 'Zugänge',
+	);
+}
+
+/** Link-Button „Jetzt abgleichen“; $back = Reiter, auf den danach zurückgesprungen wird. */
+function sjn_sync_button( $back, $primary = false ) {
+	$url = wp_nonce_url( admin_url( 'admin-post.php?action=sjn_sync_board&back=' . $back ), 'sjn_sync_board' );
+	return '<a class="button' . ( $primary ? ' button-primary' : '' ) . '" href="' . esc_url( $url ) . '">Jetzt abgleichen</a>';
+}
+
 function sjn_settings_page() {
 	if ( ! current_user_can( 'manage_options' ) ) {
 		return;
 	}
+	$tabs = sjn_admin_tabs();
+	$tab  = isset( $_GET['tab'] ) ? sanitize_key( $_GET['tab'] ) : 'uebersicht';
+	$tab  = isset( $tabs[ $tab ] ) ? $tab : 'uebersicht';
+	echo '<div class="wrap"><h1>HKC Gutscheine</h1><nav class="nav-tab-wrapper" style="margin-bottom:16px">';
+	foreach ( $tabs as $key => $label ) {
+		echo '<a href="' . esc_url( sjn_admin_url( $key ) ) . '" class="nav-tab' . ( $key === $tab ? ' nav-tab-active' : '' ) . '">' . esc_html( $label ) . '</a>';
+	}
+	echo '</nav>';
+	switch ( $tab ) {
+		case 'veranstaltungen':
+			sjn_tab_events();
+			break;
+		case 'abgleich':
+			sjn_tab_sync();
+			break;
+		case 'datenquelle':
+			sjn_source_section();
+			break;
+		case 'zugaenge':
+			sjn_credentials_section();
+			break;
+		default:
+			sjn_tab_overview();
+	}
+	echo '</div>';
+}
+
+/** Reiter „Übersicht“: Stand auf einen Blick. */
+function sjn_tab_overview() {
+	global $wpdb;
+	$status   = get_option( SJN_SYNC_STATUS );
+	$settings = sjn_settings();
+	$table    = sjn_coupon_table();
+	$counts   = array( 'member' => 0, 'board' => 0, 'inactive' => 0 );
+	if ( $table ) {
+		foreach ( (array) $wpdb->get_results( "SELECT title, status FROM {$table} WHERE title LIKE 'SJN %' OR title LIKE 'HKC %'" ) as $c ) {
+			if ( 'active' !== $c->status ) {
+				$counts['inactive']++;
+			} elseif ( false !== strpos( $c->title, SJN_BOARD_SUFFIX ) ) {
+				$counts['board']++;
+			} else {
+				$counts['member']++;
+			}
+		}
+	}
+	$missing = get_option( SJN_MISSING_OPTION );
+	$next    = wp_next_scheduled( SJN_SYNC_HOOK );
+	$rows    = array(
+		'Datenquelle'          => sjn_source_label() . ( sjn_source_ready() ? '' : ' – ⚠ nicht eingerichtet' ),
+		'Letzter Abgleich'     => $status ? $status['time'] . ' – ' . ( $status['ok'] ? 'OK: ' : '⚠ Fehler: ' ) . $status['message'] : 'noch nicht gelaufen',
+		'Nächster Abgleich'    => $next ? wp_date( 'd.m.Y H:i', $next ) : '–',
+		'Aktive Coupons'       => $counts['member'] . ' Mitglieder (' . number_format( $settings['amount'], 2, ',', '' ) . ' €), ' . $counts['board'] . ' Vorstand (100 %)',
+		'Inaktive Coupons'     => $counts['inactive'] . ' (ausgetreten, Code geändert oder gesperrt)',
+		'Ohne Code'            => is_array( $missing ) ? count( $missing ) . ' aktive Mitglieder' : '–',
+		'Veranstaltungen'      => count( $settings['event_forms'] ) . ' Formulare (Vorstand frei), davon ' . count( $settings['member_forms'] ) . ' mit Mitgliederrabatt',
+	);
+	echo '<table class="widefat striped" style="max-width:900px"><tbody>';
+	foreach ( $rows as $k => $v ) {
+		echo '<tr><th style="width:200px">' . esc_html( $k ) . '</th><td>' . esc_html( $v ) . '</td></tr>';
+	}
+	echo '</tbody></table><p>' . sjn_sync_button( 'uebersicht', true ) . '</p>';
+	echo '<p class="description">Der Vorstand ist bei allen Veranstaltungen kostenfrei. Mitglieder bekommen den Rabatt nur bei Formularen mit Haken „Mitgliederrabatt“, jeweils einmal pro Formular. Codes vergibt das HKC Portal, die Website liest nur.</p>';
+}
+
+/** Reiter „Veranstaltungen“: Haken je Formular und Rabattbetrag. */
+function sjn_tab_events() {
 	global $wpdb;
 	$settings = sjn_settings();
 	$forms    = $wpdb->get_results( "SELECT id, title, has_payment, form_fields FROM {$wpdb->prefix}fluentform_forms WHERE has_payment = 1 OR id IN (" . implode( ',', array_map( 'intval', array_merge( array( 0 ), $settings['event_forms'], $settings['member_forms'] ) ) ) . ") ORDER BY id DESC" );
-	$log      = get_option( SJN_LOG_OPTION );
-	echo '<div class="wrap"><h1>HKC Gutscheine</h1>';
 	if ( isset( $_GET['saved'] ) ) {
-		echo '<div class="notice notice-success"><p>Gespeichert. Die Coupons werden beim nächsten Abgleich angepasst.</p></div>';
+		echo '<div class="notice notice-success inline"><p>Gespeichert. Die Coupons werden beim nächsten Abgleich angepasst. ' . sjn_sync_button( 'veranstaltungen' ) . '</p></div>';
 	}
 	echo '<div class="notice notice-info inline"><p><strong>Neue Veranstaltung mit Gutscheinen:</strong> 1. Formular wie gewohnt kopieren (z. B. vom letzten Lehrgang). 2. Im Formular-Editor das Feld „Gutschein“ (Coupon) unter die Ticket-Auswahl ziehen und speichern. 3. Hier „Veranstaltung“ und ggf. „Mitgliederrabatt“ anhaken, speichern, „Jetzt abgleichen“. Optional: In der Teilnehmer-Mail unter Gesamtbetrag den Platzhalter {sjn_vorstand_hinweis} einfügen (Auswahl „HKC Gutscheine“). Großschreibung und automatisches Einlösen des Codes laufen automatisch.</p></div>';
-	echo '<p>Der Vorstand ist bei allen Veranstaltungen kostenfrei. Mitglieder bekommen den Rabatt nur bei Formularen mit Haken „Mitgliederrabatt“, jeweils einmal pro Formular. Shop-Formulare ohne Haken lassen.</p>';
+	echo '<p>Shop-Formulare (z. B. Bestellungen) ohne Haken lassen.</p>';
 	echo '<form method="post" action="' . esc_url( admin_url( 'admin-post.php' ) ) . '">';
 	wp_nonce_field( 'sjn_save_settings' );
 	echo '<input type="hidden" name="action" value="sjn_save_settings">';
@@ -1456,19 +1548,23 @@ function sjn_settings_page() {
 	echo '<p><label>Rabatt für Mitglieder in €: <input type="text" name="amount" value="' . esc_attr( number_format( $settings['amount'], 2, ',', '' ) ) . '" size="6"></label></p>';
 	submit_button( 'Speichern' );
 	echo '</form>';
-	sjn_credentials_section();
-	sjn_source_section();
+}
+
+/** Reiter „Abgleich & Protokoll“. */
+function sjn_tab_sync() {
+	$next = wp_next_scheduled( SJN_SYNC_HOOK );
+	echo '<p>Der Abgleich mit ' . esc_html( sjn_source_label() ) . ' läuft jede Nacht gegen 03:00' . ( $next ? ' (nächster Lauf ' . esc_html( wp_date( 'd.m.Y H:i', $next ) ) . ')' : '' ) . '. Mehr als ' . (int) SJN_MAX_NEW . ' neue Codes auf einmal werden nur per Klick angelegt.</p>';
+	echo '<p>' . sjn_sync_button( 'abgleich', true ) . '</p>';
 	$missing = get_option( SJN_MISSING_OPTION );
 	if ( is_array( $missing ) && $missing ) {
-		echo '<p>' . count( $missing ) . ' aktive Mitglieder ohne Code in ' . sjn_source_label() . ' (Stand letzter Abgleich; Codes vergibt das HKC Portal): Nr. ' . esc_html( implode( ', ', array_slice( $missing, 0, 50 ) ) ) . '</p>';
+		echo '<p>' . count( $missing ) . ' aktive Mitglieder ohne Code in ' . esc_html( sjn_source_label() ) . ' (Stand letzter Abgleich; Codes vergibt das HKC Portal): Nr. ' . esc_html( implode( ', ', array_slice( $missing, 0, 50 ) ) ) . ( count( $missing ) > 50 ? ', …' : '' ) . '</p>';
 	}
-	$url = wp_nonce_url( admin_url( 'admin-post.php?action=sjn_sync_board' ), 'sjn_sync_board' );
-	echo '<p><a class="button" href="' . esc_url( $url ) . '">Jetzt abgleichen</a></p>';
-	echo '<h2>Letzte Abgleiche</h2><table class="widefat striped" style="max-width:900px"><thead><tr><th>Zeit</th><th>Ergebnis</th><th>Einzelheiten</th></tr></thead><tbody>';
+	$log = get_option( SJN_LOG_OPTION );
+	echo '<h2>Letzte Abgleiche</h2><table class="widefat striped" style="max-width:1000px"><thead><tr><th style="width:150px">Zeit</th><th>Ergebnis</th><th>Einzelheiten</th></tr></thead><tbody>';
 	foreach ( is_array( $log ) ? $log : array() as $e ) {
 		echo '<tr><td>' . esc_html( $e['time'] ) . '</td><td>' . esc_html( ( $e['ok'] ? 'OK: ' : 'Fehler: ' ) . $e['message'] ) . '</td><td>' . esc_html( implode( ', ', array_slice( (array) $e['details'], 0, 30 ) ) ) . '</td></tr>';
 	}
-	echo '</tbody></table></div>';
+	echo '</tbody></table>';
 }
 
 // Letzter Lauf und Links in der Plugin-Liste.
@@ -1481,7 +1577,7 @@ add_filter( 'plugin_row_meta', function ( $meta, $file ) {
 		? esc_html( 'Abgleich ' . $status['time'] . ': ' . ( $status['ok'] ? 'OK, ' : 'Fehler, ' ) . $status['message'] )
 		: 'Abgleich: noch nicht gelaufen';
 	$meta[] = esc_html( 'Datenquelle: ' . sjn_source_label() );
-	$meta[] = '<a href="' . esc_url( admin_url( 'options-general.php?page=hkc-gutscheine' ) ) . '">Einstellungen</a>';
+	$meta[] = '<a href="' . esc_url( sjn_admin_url() ) . '">Einstellungen</a>';
 	$meta[] = '<a href="' . esc_url( wp_nonce_url( admin_url( 'admin-post.php?action=sjn_sync_board' ), 'sjn_sync_board' ) ) . '">Jetzt abgleichen</a>';
 	return $meta;
 }, 10, 2 );
