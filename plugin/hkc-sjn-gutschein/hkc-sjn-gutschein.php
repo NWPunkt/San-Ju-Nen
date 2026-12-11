@@ -1,8 +1,8 @@
 <?php
 /**
  * Plugin Name: HKC San-Ju-Nen Gutschein
- * Description: Persönliche Mitglieder-Gutscheincodes für Fluent-Forms-Anmeldungen mit Bezahlung: Mitgliederrabatt je Formular zuschaltbar, Vorstand bei Veranstaltungen kostenfrei, jeder Code einmal pro Veranstaltung. Codes kommen aus EasyVerein (erzeugt vom HKC Portal), die Website liest nur.
- * Version: 2.2.0
+ * Description: Persönliche Mitglieder-Gutscheincodes für Fluent-Forms-Anmeldungen mit Bezahlung: Mitgliederrabatt je Formular zuschaltbar, Vorstand bei Veranstaltungen kostenfrei, jeder Code einmal pro Veranstaltung. Codes kommen aus EasyVerein oder HKCBase (umschaltbar; erzeugt vom HKC Portal), die Website liest nur.
+ * Version: 2.3.0
  * Author: HKC Magdeburg-Barleben e.V.
  * Requires PHP: 7.0
  */
@@ -32,6 +32,12 @@
  *    aus EV; gültig -> Coupon sofort anlegen; sonst "Dieser Gutscheincode ist unbekannt."
  *  - Doppelklick-Schutz: Tabelle {prefix}hkc_sjn_redemptions mit UNIQUE(code, form_id) plus kurzer Mutex.
  *
+ * Seit 2.3.0: Datenquelle umschaltbar (Einstellungen › HKC Gutscheine): EasyVerein (Standard) oder HKCBase.
+ *  - HKCBase wird nur gelesen (/members, /member-groups, /custom-fields, /members/stats); Zugang über HKC_HKCBASE_URL
+ *    und HKC_HKCBASE_TOKEN in wp-config.php, Token-Erneuerung automatisch (siehe Abschnitt 2b).
+ *  - Gleiche Referenzen wie bisher (Mitgliedsnummer bzw. "ID<EasyVerein-ID>"), daher bleiben die Coupons beim Wechsel erhalten.
+ *  - „Quellen vergleichen“ liest beide und zeigt Unterschiede, ohne etwas zu ändern. Gewechselt wird nur von Hand.
+ *
  * Später nachrüstbar, Betrag pro Formular: Fluent Forms rechnet serverseitig in
  * PaymentAction::applyDiscountCodes() mit $coupon->amount aus CouponModel::getValidCoupons() (FF Pro), ohne Filter.
  * Ein eigener Betrag pro Formular bräuchte einen Eingriff dort und in der AJAX-Antwort von fluentform_apply_coupon (FF Pro).
@@ -41,7 +47,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-const SJN_PLUGIN_VERSION  = '2.2.0';
+const SJN_PLUGIN_VERSION  = '2.3.0';
 const SJN_LEGACY_FORM_ID  = 30;
 const SJN_USED_MESSAGE    = 'Dieser Gutscheincode wurde bereits eingelöst.';
 const SJN_SETTINGS_OPTION = 'hkc_sjn_settings';
@@ -450,7 +456,334 @@ function sjn_ev_maybe_refresh( $needed ) {
 	return 'Token-Erneuerung fehlgeschlagen, bisheriger Token bleibt';
 }
 
-/* ---------- 3) Abgleich mit EasyVerein (nur lesend) ---------- */
+/* ---------- 2b) HKCBase-Zugriff (seit 2.3.0, nur lesend) ---------- */
+
+/*
+ * HKCBase (eigene Vereinsverwaltung, löst EasyVerein ab) als zweite Datenquelle.
+ * wp-config.php:
+ *   define( 'HKC_HKCBASE_URL', 'https://base.hkc-magdeburg.de' );   // Domain (-> ?rest_route=/hkcbase/v1) oder volle API-Adresse
+ *   define( 'HKC_HKCBASE_TOKEN', 'hkc_xxxxxxxxxxxx_...' );            // API-Token eines Benutzers mit „Mitglieder: Lesen“, ohne Gruppen-Einschränkung
+ *   optional: define( 'HKC_HKCBASE_CODE_FIELD', 'gutscheincode' );    // Feldschlüssel, sonst Feld mit Bezeichnung „Gutscheincode“
+ * HKCBase-Tokens gelten 30 Tage; ab Tag 15 meldet jede Antwort X-HKC-Token-Refresh-Needed, dann holt der nächtliche
+ * Abgleich mit GET /tokens/refresh einen neuen Token (der alte ist danach sofort ungültig) und speichert ihn als Option.
+ */
+
+const SJN_SOURCE_OPTION   = 'hkc_sjn_source';
+const SJN_SOURCE_EV       = 'easyverein';
+const SJN_SOURCE_HB       = 'hkcbase';
+const SJN_HB_TOKEN_STORE  = 'hkc_sjn_hb_token_store';
+const SJN_HB_CODE_LABEL   = 'Gutscheincode';
+const SJN_HB_TOKEN_REGEX  = '/^hkc_[a-z0-9]{12}_[a-z0-9]{40}$/';
+const SJN_COMPARE_RESULT  = 'hkc_sjn_compare_result';
+
+/** Aktive Datenquelle (Standard EasyVerein). */
+function sjn_source() {
+	return SJN_SOURCE_HB === get_option( SJN_SOURCE_OPTION ) ? SJN_SOURCE_HB : SJN_SOURCE_EV;
+}
+
+function sjn_source_label( $source = null ) {
+	return SJN_SOURCE_HB === ( $source ?? sjn_source() ) ? 'HKCBase' : 'EasyVerein';
+}
+
+/** Basisadresse der HKCBase-API ohne Schrägstrich am Ende, '' wenn nicht eingetragen. */
+function sjn_hb_base() {
+	if ( ! defined( 'HKC_HKCBASE_URL' ) || ! HKC_HKCBASE_URL ) {
+		return '';
+	}
+	$url = rtrim( trim( (string) HKC_HKCBASE_URL ), '/' );
+	if ( ! preg_match( '#^https?://#i', $url ) ) {
+		$url = 'https://' . $url;
+	}
+	// Nur die Domain angegeben: ?rest_route= funktioniert auch ohne „schöne“ Permalinks (so bei base.hkc-magdeburg.de).
+	if ( false === strpos( $url, 'rest_route=' ) && ! preg_match( '#/wp-json/hkcbase/v1$#', $url ) ) {
+		$url .= '/?rest_route=/hkcbase/v1';
+	}
+	return $url;
+}
+
+function sjn_hb_config_token() {
+	if ( ! defined( 'HKC_HKCBASE_TOKEN' ) || ! HKC_HKCBASE_TOKEN ) {
+		return '';
+	}
+	return trim( preg_replace( '/^\s*Bearer\s+/i', '', (string) HKC_HKCBASE_TOKEN ) );
+}
+
+/** Gespeicherter (erneuerter) HKCBase-Token, solange in wp-config.php derselbe Ausgangstoken steht. */
+function sjn_hb_store() {
+	$base = sjn_hb_config_token();
+	if ( '' === $base ) {
+		return null;
+	}
+	$store = get_option( SJN_HB_TOKEN_STORE );
+	if ( ! is_array( $store ) || ( $store['base'] ?? '' ) !== hash( 'sha256', $base ) ) {
+		$store = array( 'base' => hash( 'sha256', $base ), 'token' => $base, 'since' => time() );
+		update_option( SJN_HB_TOKEN_STORE, $store, false );
+	}
+	return $store;
+}
+
+function sjn_hb_token() {
+	$store = sjn_hb_store();
+	return $store ? (string) $store['token'] : '';
+}
+
+/**
+ * Lesende Anfrage (GET) an HKCBase. $path z. B. '/members', $query als Array.
+ * array( status, daten, kopfzeilen ) oder WP_Error.
+ */
+function sjn_hb_request( $path, $query = array(), $token = null ) {
+	$base = sjn_hb_base();
+	if ( '' === $base ) {
+		return new WP_Error( 'sjn_hb', 'HKCBase-Adresse (HKC_HKCBASE_URL) fehlt in wp-config.php' );
+	}
+	$url      = $query ? add_query_arg( array_map( 'rawurlencode', $query ), $base . $path ) : $base . $path;
+	$response = wp_remote_get( $url, array(
+		'timeout' => 30,
+		'headers' => array(
+			'Authorization' => 'Bearer ' . ( null === $token ? sjn_hb_token() : $token ),
+			'Accept'        => 'application/json',
+		),
+	) );
+	if ( is_wp_error( $response ) ) {
+		return new WP_Error( 'sjn_hb', 'HKCBase nicht erreichbar: ' . $response->get_error_message() );
+	}
+	if ( 'true' === strtolower( (string) wp_remote_retrieve_header( $response, 'x-hkc-token-refresh-needed' ) ) ) {
+		$GLOBALS['sjn_hb_refresh_needed'] = true;
+	}
+	return array(
+		(int) wp_remote_retrieve_response_code( $response ),
+		json_decode( wp_remote_retrieve_body( $response ), true ),
+		wp_remote_retrieve_headers( $response ),
+	);
+}
+
+/** Antwort prüfen: Daten bei HTTP 200, sonst WP_Error mit verständlicher Meldung. */
+function sjn_hb_data( $res, $what ) {
+	if ( is_wp_error( $res ) ) {
+		return $res;
+	}
+	list( $code, $data ) = $res;
+	if ( 200 === $code && is_array( $data ) ) {
+		return $data;
+	}
+	$hint = array(
+		0   => 'keine gültige Antwort',
+		401 => 'Token abgelehnt (ungültig oder abgelaufen) – bitte neuen Token in wp-config.php eintragen',
+		403 => 'keine Berechtigung – der Token-Benutzer braucht „Mitglieder: Lesen“',
+		404 => 'Adresse nicht gefunden – HKC_HKCBASE_URL prüfen',
+		429 => 'zu viele Anfragen (Rate-Limit), später erneut versuchen',
+	);
+	$msg = $hint[ $code ] ?? ( 'HTTP ' . $code );
+	if ( 200 === $code ) {
+		$msg = $hint[0];
+	}
+	return new WP_Error( 'sjn_hb', $what . ': ' . $msg );
+}
+
+/** Alle Mitglieder seitenweise (500 je Seite) lesen. */
+function sjn_hb_all_members() {
+	$items = array();
+	for ( $page = 1; $page <= 50; $page++ ) {
+		$res  = sjn_hb_request( '/members', array( 'per_page' => 500, 'page' => $page, 'sort' => 'member_number', 'order' => 'asc' ) );
+		$data = sjn_hb_data( $res, 'Mitglieder' );
+		if ( is_wp_error( $data ) ) {
+			return $data;
+		}
+		$items = array_merge( $items, $data );
+		$pages = (int) ( $res[2]['x-wp-totalpages'] ?? 1 );
+		if ( $page >= $pages || count( $data ) < 500 ) {
+			$total = (int) ( $res[2]['x-wp-total'] ?? count( $items ) );
+			if ( count( $items ) !== $total ) {
+				return new WP_Error( 'sjn_hb', 'HKCBase lieferte ' . count( $items ) . ' von ' . $total . ' Mitgliedern – nichts geändert' );
+			}
+			return $items;
+		}
+	}
+	return new WP_Error( 'sjn_hb', 'Zu viele Seiten in der HKCBase-Antwort' );
+}
+
+/** Schlüssel des Felds „Gutscheincode“ in HKCBase (oder WP_Error). */
+function sjn_hb_code_field() {
+	$fields = sjn_hb_data( sjn_hb_request( '/custom-fields' ), 'individuelle Felder' );
+	if ( is_wp_error( $fields ) ) {
+		return $fields;
+	}
+	$want = defined( 'HKC_HKCBASE_CODE_FIELD' ) && HKC_HKCBASE_CODE_FIELD ? (string) HKC_HKCBASE_CODE_FIELD : '';
+	foreach ( (array) ( $fields['items'] ?? array() ) as $f ) {
+		$key = (string) ( $f['field_key'] ?? '' );
+		if ( '' !== $want ? $key === $want : ( 0 === strcasecmp( trim( (string) ( $f['label'] ?? '' ) ), SJN_HB_CODE_LABEL ) || 'gutscheincode' === $key ) ) {
+			return $key;
+		}
+	}
+	return new WP_Error( 'sjn_hb', 'Feld "' . ( '' !== $want ? $want : SJN_HB_CODE_LABEL ) . '" in HKCBase nicht gefunden' );
+}
+
+/**
+ * Mitglieder und Gutscheincodes aus HKCBase, gleicher Aufbau wie sjn_ev_members().
+ * Referenz: Mitgliedsnummer, sonst "ID<EasyVerein-ID>" (wie bisher), sonst "HB<HKCBase-ID>".
+ * Aktiv = Status aktiv oder zukünftig (wie bei EasyVerein); Anträge und Ausgetretene sind inaktiv.
+ */
+function sjn_hb_members() {
+	if ( '' === sjn_hb_token() ) {
+		return new WP_Error( 'sjn_hb', 'Kein HKCBase-Token (HKC_HKCBASE_TOKEN) eingetragen' );
+	}
+	// Eingeschränkte Rollen sehen nur einen Teil der Mitglieder; dann liefert /members/stats keinen Status.
+	$stats = sjn_hb_data( sjn_hb_request( '/members/stats' ), 'Kennzahlen' );
+	if ( is_wp_error( $stats ) ) {
+		return $stats;
+	}
+	if ( ! is_array( $stats['status'] ?? null ) ) {
+		return new WP_Error( 'sjn_hb', 'Der HKCBase-Token-Benutzer ist auf Gruppen eingeschränkt und sieht nicht alle Mitglieder' );
+	}
+	$groups = sjn_hb_data( sjn_hb_request( '/member-groups' ), 'Gruppen' );
+	if ( is_wp_error( $groups ) ) {
+		return $groups;
+	}
+	$group_id = null;
+	foreach ( (array) ( $groups['items'] ?? array() ) as $g ) {
+		if ( isset( $g['name'] ) && 0 === strcasecmp( trim( $g['name'] ), SJN_BOARD_GROUP ) ) {
+			$group_id = (int) $g['id'];
+		}
+	}
+	if ( null === $group_id ) {
+		return new WP_Error( 'sjn_hb', 'Gruppe "' . SJN_BOARD_GROUP . '" in HKCBase nicht gefunden' );
+	}
+	$field = sjn_hb_code_field();
+	if ( is_wp_error( $field ) ) {
+		return $field;
+	}
+	$members = sjn_hb_all_members();
+	if ( is_wp_error( $members ) ) {
+		return $members;
+	}
+	$out = array( 'active' => array(), 'inactive' => array(), 'board' => array(), 'codes' => array() );
+	foreach ( $members as $m ) {
+		if ( empty( $m['id'] ) || ! empty( $m['deleted_at'] ) ) {
+			continue;
+		}
+		$number = trim( (string) ( $m['member_number'] ?? '' ) );
+		if ( '' !== $number ) {
+			$ref = $number;
+		} elseif ( ! empty( $m['easyverein_id'] ) ) {
+			$ref = 'ID' . (int) $m['easyverein_id'];
+		} else {
+			$ref = 'HB' . (int) $m['id'];
+		}
+		$value = $m['custom'][ $field ] ?? '';
+		$code  = is_scalar( $value ) ? sjn_normalize_code( $value ) : '';
+		if ( '' !== $code ) {
+			$out['codes'][ $ref ] = $code;
+		}
+		$status = (string) ( $m['status'] ?? '' );
+		if ( 'active' !== $status && 'future' !== $status ) {
+			$out['inactive'][ $ref ] = (int) $m['id'];
+			continue;
+		}
+		$out['active'][ $ref ] = (int) $m['id'];
+		if ( in_array( $group_id, array_map( 'intval', (array) ( $m['groups'] ?? array() ) ), true ) ) {
+			$out['board'][ $ref ] = true;
+		}
+	}
+	return $out;
+}
+
+/**
+ * HKCBase-Token erneuern, wenn HKCBase es verlangt (ab Tag 15). Der alte Token ist danach sofort ungültig,
+ * deshalb wird der neue in jedem Fall gespeichert und anschließend geprüft.
+ */
+function sjn_hb_maybe_refresh( $needed ) {
+	$store = sjn_hb_store();
+	if ( ! $store || ! $needed ) {
+		return '';
+	}
+	$res = sjn_hb_request( '/tokens/refresh', array(), $store['token'] );
+	if ( is_wp_error( $res ) || 200 !== $res[0] || ! is_array( $res[1] ) ) {
+		return 'HKCBase-Token-Erneuerung fehlgeschlagen, bisheriger Token bleibt';
+	}
+	if ( empty( $res[1]['refreshed'] ) ) {
+		return '';
+	}
+	$token = trim( (string) ( $res[1]['token'] ?? '' ) );
+	if ( ! preg_match( SJN_HB_TOKEN_REGEX, $token ) ) {
+		return 'HKCBase-Token-Erneuerung lieferte keinen gültigen Token';
+	}
+	$store['token'] = $token;
+	$store['since'] = time();
+	update_option( SJN_HB_TOKEN_STORE, $store, false );
+	$probe = sjn_hb_request( '/me', array(), $token );
+	return ( ! is_wp_error( $probe ) && 200 === $probe[0] ) ? 'HKCBase-Token erneuert' : 'HKCBase-Token erneuert, Prüfung fehlgeschlagen';
+}
+
+/* ---------- 2c) Datenquelle wählen (seit 2.3.0) ---------- */
+
+/** Ist die Quelle eingerichtet (Token bzw. Adresse und Token)? */
+function sjn_source_ready( $source = null ) {
+	return SJN_SOURCE_HB === ( $source ?? sjn_source() )
+		? '' !== sjn_hb_base() && '' !== sjn_hb_token()
+		: '' !== sjn_ev_token();
+}
+
+/** Mitglieder und Codes aus der gewählten (oder angegebenen) Quelle. */
+function sjn_source_members( $source = null ) {
+	return SJN_SOURCE_HB === ( $source ?? sjn_source() ) ? sjn_hb_members() : sjn_ev_members();
+}
+
+/** Token der aktiven Quelle ggf. erneuern; Hinweistext für das Protokoll. */
+function sjn_source_maybe_refresh() {
+	return SJN_SOURCE_HB === sjn_source()
+		? sjn_hb_maybe_refresh( ! empty( $GLOBALS['sjn_hb_refresh_needed'] ) )
+		: sjn_ev_maybe_refresh( ! empty( $GLOBALS['sjn_ev_refresh_needed'] ) );
+}
+
+/** Beide Quellen lesen und vergleichen (nur lesend, ändert keine Coupons). */
+function sjn_compare_sources() {
+	$result = array( 'time' => current_time( 'mysql' ), 'sources' => array() );
+	$data   = array();
+	foreach ( array( SJN_SOURCE_EV, SJN_SOURCE_HB ) as $src ) {
+		$t0  = microtime( true );
+		$d   = sjn_source_ready( $src ) ? sjn_source_members( $src ) : new WP_Error( 'sjn', 'nicht eingerichtet' );
+		$sec = round( microtime( true ) - $t0, 1 );
+		if ( is_wp_error( $d ) ) {
+			$result['sources'][ $src ] = array( 'error' => $d->get_error_message() );
+			continue;
+		}
+		$data[ $src ]              = $d;
+		$result['sources'][ $src ] = array(
+			'active'   => count( $d['active'] ),
+			'inactive' => count( $d['inactive'] ),
+			'board'    => count( $d['board'] ),
+			'codes'    => count( array_intersect_key( $d['codes'], $d['active'] ) ),
+			'seconds'  => $sec,
+		);
+	}
+	if ( count( $data ) === 2 ) {
+		$ev   = $data[ SJN_SOURCE_EV ];
+		$hb   = $data[ SJN_SOURCE_HB ];
+		$diff = array(
+			'nur_ev_aktiv'     => array_keys( array_diff_key( $ev['active'], $hb['active'] ) ),
+			'nur_hb_aktiv'     => array_keys( array_diff_key( $hb['active'], $ev['active'] ) ),
+			'vorstand_nur_ev'  => array_keys( array_diff_key( $ev['board'], $hb['board'] ) ),
+			'vorstand_nur_hb'  => array_keys( array_diff_key( $hb['board'], $ev['board'] ) ),
+			'code_abweichend'  => array(),
+			'code_fehlt_in_hb' => array(),
+		);
+		foreach ( array_intersect_key( $ev['active'], $hb['active'] ) as $ref => $id ) {
+			$a = $ev['codes'][ $ref ] ?? '';
+			$b = $hb['codes'][ $ref ] ?? '';
+			if ( '' !== $a && '' === $b ) {
+				$diff['code_fehlt_in_hb'][] = $ref;
+			} elseif ( $a !== $b ) {
+				$diff['code_abweichend'][] = $ref;
+			}
+		}
+		$result['diff'] = $diff;
+		$result['same'] = ! array_filter( $diff );
+	}
+	update_option( SJN_COMPARE_RESULT, $result, false );
+	return $result;
+}
+
+/* ---------- 3) Abgleich mit der Datenquelle (nur lesend) ---------- */
 
 /**
  * Mitglieder und Gutscheincodes aus EasyVerein.
@@ -505,9 +838,12 @@ function sjn_ev_members() {
 	return $out;
 }
 
-/** EV-Daten mit 5-Minuten-Cache; $fresh lädt neu (höchstens einmal je 5 Minuten). */
+/** Daten der aktiven Quelle mit 5-Minuten-Cache; $fresh lädt neu (höchstens einmal je 5 Minuten). */
 function sjn_ev_members_cached( $fresh = false ) {
 	$data = get_transient( SJN_EV_CACHE );
+	if ( is_array( $data ) && sjn_source() !== ( $data['source'] ?? SJN_SOURCE_EV ) ) {
+		$data = null; // Cache stammt aus der anderen Quelle
+	}
 	if ( is_array( $data ) && ! $fresh ) {
 		return $data;
 	}
@@ -515,10 +851,11 @@ function sjn_ev_members_cached( $fresh = false ) {
 		return is_array( $data ) ? $data : null;
 	}
 	set_transient( SJN_EV_FRESH_LOCK, 1, 5 * MINUTE_IN_SECONDS );
-	$ev = sjn_ev_members();
+	$ev = sjn_source_members();
 	if ( is_wp_error( $ev ) ) {
 		return is_array( $data ) ? $data : null;
 	}
+	$ev['source'] = sjn_source();
 	set_transient( SJN_EV_CACHE, $ev, 5 * MINUTE_IN_SECONDS );
 	return $ev;
 }
@@ -559,10 +896,10 @@ function sjn_insert_coupon( $table, $ref, $code, $is_board, $allowed ) {
 	return false !== $wpdb->insert( $table, $row );
 }
 
-/** Beim Einlösen: unbekannten Code in EV suchen (Cache, sonst einmal frisch) und für ein aktives Mitglied anlegen. */
+/** Beim Einlösen: unbekannten Code in der Datenquelle suchen (Cache, sonst einmal frisch) und für ein aktives Mitglied anlegen. */
 function sjn_create_coupon_from_ev( $code ) {
 	$table = sjn_coupon_table();
-	if ( '' === sjn_ev_token() || ! $table ) {
+	if ( ! sjn_source_ready() || ! $table ) {
 		return false;
 	}
 	foreach ( array( false, true ) as $fresh ) {
@@ -614,8 +951,11 @@ function sjn_sync_board( $manual = false ) {
 }
 
 function sjn_sync_board_run( $manual ) {
-	if ( '' === sjn_ev_token() ) {
-		sjn_log( false, 'Kein Token (HKC_EASYVEREIN_TOKEN) eingetragen, Abgleich nicht aktiv' );
+	$label = sjn_source_label();
+	if ( ! sjn_source_ready() ) {
+		sjn_log( false, SJN_SOURCE_HB === sjn_source()
+			? 'HKCBase nicht eingerichtet (HKC_HKCBASE_URL/HKC_HKCBASE_TOKEN), Abgleich nicht aktiv'
+			: 'Kein Token (HKC_EASYVEREIN_TOKEN) eingetragen, Abgleich nicht aktiv' );
 		return;
 	}
 	$table = sjn_coupon_table();
@@ -623,15 +963,16 @@ function sjn_sync_board_run( $manual ) {
 		sjn_log( false, 'Coupon-Tabelle von Fluent Forms nicht gefunden' );
 		return;
 	}
-	$ev = sjn_ev_members();
+	$ev = sjn_source_members();
 	if ( is_wp_error( $ev ) ) {
-		sjn_log( false, $ev->get_error_message() . ' – nichts geändert' );
+		sjn_log( false, $label . ': ' . $ev->get_error_message() . ' – nichts geändert' );
 		return;
 	}
 	if ( count( $ev['board'] ) < 1 || count( $ev['board'] ) > SJN_BOARD_MAX || count( $ev['active'] ) < 10 ) {
-		sjn_log( false, 'Unplausible Daten (' . count( $ev['board'] ) . ' Vorstand, ' . count( $ev['active'] ) . ' aktiv) – nichts geändert' );
+		sjn_log( false, $label . ': unplausible Daten (' . count( $ev['board'] ) . ' Vorstand, ' . count( $ev['active'] ) . ' aktiv) – nichts geändert' );
 		return;
 	}
+	$ev['source'] = sjn_source();
 	set_transient( SJN_EV_CACHE, $ev, 5 * MINUTE_IN_SECONDS );
 
 	global $wpdb;
@@ -661,7 +1002,7 @@ function sjn_sync_board_run( $manual ) {
 	$replaced      = array(); // ref => [alte Coupons], nur deaktivieren, wenn der neue Coupon da ist
 	$details       = array();
 	foreach ( $dupes as $d ) {
-		$details[] = 'doppelter Code in EasyVerein übersprungen';
+		$details[] = 'doppelter Code in ' . $label . ' übersprungen';
 	}
 	foreach ( $ev['active'] as $ref => $id ) {
 		$code = $ev['codes'][ $ref ] ?? '';
@@ -709,7 +1050,7 @@ function sjn_sync_board_run( $manual ) {
 	}
 	$skip_deactivate = count( $ev['active'] ) < 0.9 * $known_active;
 	if ( $skip_deactivate ) {
-		$details[]     = 'EasyVerein lieferte weniger als 90 % der bekannten Aktiven – keine Deaktivierungen';
+		$details[]     = $label . ' lieferte weniger als 90 % der bekannten Aktiven – keine Deaktivierungen';
 		$to_deactivate = array();
 	}
 
@@ -764,9 +1105,9 @@ function sjn_sync_board_run( $manual ) {
 
 	$without = count( array_diff_key( $ev['active'], $ev['codes'] ) );
 	update_option( SJN_MISSING_OPTION, array_keys( array_diff_key( $ev['active'], $ev['codes'] ) ), false );
-	$note = sjn_ev_maybe_refresh( ! empty( $GLOBALS['sjn_ev_refresh_needed'] ) );
-	sjn_log( true, count( $ev['board'] ) . ' Vorstand, ' . count( $ev['active'] ) . ' aktive Mitglieder, ' . $created . ' neue Coupons, '
-		. ( $skip_deactivate ? 0 : count( $to_deactivate ) ) . ' deaktiviert, ' . $without . ' ohne Code in EasyVerein' . ( $note ? ', ' . $note : '' ), $details );
+	$note = sjn_source_maybe_refresh();
+	sjn_log( true, $label . ': ' . count( $ev['board'] ) . ' Vorstand, ' . count( $ev['active'] ) . ' aktive Mitglieder, ' . $created . ' neue Coupons, '
+		. ( $skip_deactivate ? 0 : count( $to_deactivate ) ) . ' deaktiviert, ' . $without . ' ohne Code in ' . $label . ( $note ? ', ' . $note : '' ), $details );
 }
 
 add_action( SJN_SYNC_HOOK, 'sjn_sync_board' );
@@ -819,6 +1160,7 @@ register_deactivation_hook( __FILE__, function () {
 	wp_clear_scheduled_hook( SJN_SYNC_HOOK );
 	delete_option( SJN_SYNC_VERSION );
 	delete_option( SJN_TOKEN_STORE );
+	delete_option( SJN_HB_TOKEN_STORE );
 	delete_transient( SJN_EV_CACHE );
 } );
 
@@ -851,6 +1193,101 @@ add_action( 'admin_post_sjn_sync_board', function () {
 	wp_safe_redirect( admin_url( 'options-general.php?page=hkc-gutscheine' ) );
 	exit;
 } );
+
+add_action( 'admin_post_sjn_save_source', function () {
+	if ( ! current_user_can( 'manage_options' ) ) {
+		wp_die( 'Keine Berechtigung' );
+	}
+	check_admin_referer( 'sjn_save_source' );
+	$want = isset( $_POST['source'] ) && SJN_SOURCE_HB === $_POST['source'] ? SJN_SOURCE_HB : SJN_SOURCE_EV;
+	$old  = sjn_source();
+	if ( $want === $old ) {
+		wp_safe_redirect( admin_url( 'options-general.php?page=hkc-gutscheine' ) );
+		exit;
+	}
+	if ( ! sjn_source_ready( $want ) ) {
+		wp_safe_redirect( admin_url( 'options-general.php?page=hkc-gutscheine&source_error=1' ) );
+		exit;
+	}
+	update_option( SJN_SOURCE_OPTION, $want, false );
+	delete_transient( SJN_EV_CACHE );
+	delete_transient( SJN_EV_FRESH_LOCK );
+	$user = wp_get_current_user();
+	sjn_log( true, 'Datenquelle gewechselt: ' . sjn_source_label( $old ) . ' → ' . sjn_source_label( $want ) . ' (von ' . $user->user_login . ')' );
+	wp_safe_redirect( admin_url( 'options-general.php?page=hkc-gutscheine&source_saved=1' ) );
+	exit;
+} );
+
+add_action( 'admin_post_sjn_compare_sources', function () {
+	if ( ! current_user_can( 'manage_options' ) ) {
+		wp_die( 'Keine Berechtigung' );
+	}
+	check_admin_referer( 'sjn_compare_sources' );
+	sjn_compare_sources();
+	wp_safe_redirect( admin_url( 'options-general.php?page=hkc-gutscheine#sjn-quelle' ) );
+	exit;
+} );
+
+/** Bereich „Datenquelle“ der Einstellungsseite. */
+function sjn_source_section() {
+	$current = sjn_source();
+	echo '<h2 id="sjn-quelle">Datenquelle für Mitglieder und Codes</h2>';
+	if ( isset( $_GET['source_saved'] ) ) {
+		echo '<div class="notice notice-success inline"><p>Datenquelle gewechselt. Wirkt sofort beim Einlösen unbekannter Codes; die Coupons werden beim nächsten Abgleich angepasst („Jetzt abgleichen“).</p></div>';
+	}
+	if ( isset( $_GET['source_error'] ) ) {
+		echo '<div class="notice notice-error inline"><p>Nicht gewechselt: Diese Quelle ist noch nicht eingerichtet (Zugangsdaten in wp-config.php fehlen).</p></div>';
+	}
+	echo '<p>Aktiv: <strong>' . esc_html( sjn_source_label() ) . '</strong>. Die Website liest nur; Codes vergibt das HKC Portal.</p>';
+	echo '<form method="post" action="' . esc_url( admin_url( 'admin-post.php' ) ) . '" onsubmit="return confirm(\'Datenquelle wirklich wechseln?\');">';
+	wp_nonce_field( 'sjn_save_source' );
+	echo '<input type="hidden" name="action" value="sjn_save_source">';
+	$rows = array(
+		SJN_SOURCE_EV => 'EasyVerein' . ( sjn_source_ready( SJN_SOURCE_EV ) ? '' : ' – nicht eingerichtet (HKC_EASYVEREIN_TOKEN fehlt)' ),
+		SJN_SOURCE_HB => 'HKCBase' . ( sjn_source_ready( SJN_SOURCE_HB ) ? ' (' . sjn_hb_base() . ')' : ' – nicht eingerichtet (HKC_HKCBASE_URL und HKC_HKCBASE_TOKEN in wp-config.php eintragen)' ),
+	);
+	foreach ( $rows as $key => $text ) {
+		echo '<p><label><input type="radio" name="source" value="' . esc_attr( $key ) . '"' . checked( $current, $key, false ) . disabled( ! sjn_source_ready( $key ), true, false ) . '> ' . esc_html( $text ) . '</label></p>';
+	}
+	submit_button( 'Datenquelle speichern', 'secondary', 'submit', false );
+	echo ' <a class="button" href="' . esc_url( wp_nonce_url( admin_url( 'admin-post.php?action=sjn_compare_sources' ), 'sjn_compare_sources' ) ) . '">Quellen vergleichen (ändert nichts)</a>';
+	echo '</form>';
+	$cmp = get_option( SJN_COMPARE_RESULT );
+	if ( is_array( $cmp ) ) {
+		echo '<h3>Vergleich vom ' . esc_html( $cmp['time'] ) . '</h3><table class="widefat striped" style="max-width:900px"><thead><tr><th>Quelle</th><th>Aktive</th><th>Inaktive</th><th>Vorstand</th><th>Aktive mit Code</th><th>Dauer</th></tr></thead><tbody>';
+		foreach ( (array) $cmp['sources'] as $src => $r ) {
+			echo '<tr><td>' . esc_html( sjn_source_label( $src ) ) . '</td>';
+			if ( isset( $r['error'] ) ) {
+				echo '<td colspan="5">Fehler: ' . esc_html( $r['error'] ) . '</td></tr>';
+				continue;
+			}
+			echo '<td>' . (int) $r['active'] . '</td><td>' . (int) $r['inactive'] . '</td><td>' . (int) $r['board'] . '</td><td>' . (int) $r['codes'] . '</td><td>' . esc_html( $r['seconds'] ) . ' s</td></tr>';
+		}
+		echo '</tbody></table>';
+		if ( isset( $cmp['diff'] ) ) {
+			if ( ! empty( $cmp['same'] ) ) {
+				echo '<p><strong>✓ Beide Quellen liefern dieselben Mitglieder, denselben Vorstand und dieselben Codes.</strong> Ein Wechsel ändert keine Coupons.</p>';
+			} else {
+				$labels = array(
+					'nur_ev_aktiv'     => 'Nur in EasyVerein aktiv',
+					'nur_hb_aktiv'     => 'Nur in HKCBase aktiv',
+					'vorstand_nur_ev'  => 'Vorstand nur in EasyVerein',
+					'vorstand_nur_hb'  => 'Vorstand nur in HKCBase',
+					'code_abweichend'  => 'Code unterschiedlich',
+					'code_fehlt_in_hb' => 'Code fehlt in HKCBase',
+				);
+				echo '<ul style="list-style:disc;margin-left:20px">';
+				foreach ( $labels as $k => $t ) {
+					$refs = (array) ( $cmp['diff'][ $k ] ?? array() );
+					if ( $refs ) {
+						echo '<li>' . esc_html( $t . ': ' . count( $refs ) . ' (Nr. ' . implode( ', ', array_slice( $refs, 0, 30 ) ) . ( count( $refs ) > 30 ? ', …' : '' ) . ')' ) . '</li>';
+					}
+				}
+				echo '</ul><p>Beim Wechsel würden diese Unterschiede im nächsten Abgleich wirksam (neue/inaktive Coupons, Vorstandsstatus).</p>';
+			}
+		}
+	}
+}
 
 function sjn_settings_page() {
 	if ( ! current_user_can( 'manage_options' ) ) {
@@ -888,9 +1325,10 @@ function sjn_settings_page() {
 	echo '<p><label>Rabatt für Mitglieder in €: <input type="text" name="amount" value="' . esc_attr( number_format( $settings['amount'], 2, ',', '' ) ) . '" size="6"></label></p>';
 	submit_button( 'Speichern' );
 	echo '</form>';
+	sjn_source_section();
 	$missing = get_option( SJN_MISSING_OPTION );
 	if ( is_array( $missing ) && $missing ) {
-		echo '<p>' . count( $missing ) . ' aktive Mitglieder ohne Code in EasyVerein (Stand letzter Abgleich; Codes vergibt das HKC Portal): Nr. ' . esc_html( implode( ', ', array_slice( $missing, 0, 50 ) ) ) . '</p>';
+		echo '<p>' . count( $missing ) . ' aktive Mitglieder ohne Code in ' . sjn_source_label() . ' (Stand letzter Abgleich; Codes vergibt das HKC Portal): Nr. ' . esc_html( implode( ', ', array_slice( $missing, 0, 50 ) ) ) . '</p>';
 	}
 	$url = wp_nonce_url( admin_url( 'admin-post.php?action=sjn_sync_board' ), 'sjn_sync_board' );
 	echo '<p><a class="button" href="' . esc_url( $url ) . '">Jetzt abgleichen</a></p>';
@@ -910,6 +1348,7 @@ add_filter( 'plugin_row_meta', function ( $meta, $file ) {
 	$meta[] = $status
 		? esc_html( 'Abgleich ' . $status['time'] . ': ' . ( $status['ok'] ? 'OK, ' : 'Fehler, ' ) . $status['message'] )
 		: 'Abgleich: noch nicht gelaufen';
+	$meta[] = esc_html( 'Datenquelle: ' . sjn_source_label() );
 	$meta[] = '<a href="' . esc_url( admin_url( 'options-general.php?page=hkc-gutscheine' ) ) . '">Einstellungen</a>';
 	$meta[] = '<a href="' . esc_url( wp_nonce_url( admin_url( 'admin-post.php?action=sjn_sync_board' ), 'sjn_sync_board' ) ) . '">Jetzt abgleichen</a>';
 	return $meta;
