@@ -2,7 +2,7 @@
 /**
  * Plugin Name: HKC San-Ju-Nen Gutschein
  * Description: Persönliche Mitglieder-Gutscheincodes für Fluent-Forms-Anmeldungen mit Bezahlung: Mitgliederrabatt je Formular zuschaltbar, Vorstand bei Veranstaltungen kostenfrei, jeder Code einmal pro Veranstaltung. Codes kommen aus EasyVerein oder HKCBase (umschaltbar; erzeugt vom HKC Portal), die Website liest nur.
- * Version: 2.3.0
+ * Version: 2.4.0
  * Author: HKC Magdeburg-Barleben e.V.
  * Requires PHP: 7.0
  */
@@ -38,6 +38,9 @@
  *  - Gleiche Referenzen wie bisher (Mitgliedsnummer bzw. "ID<EasyVerein-ID>"), daher bleiben die Coupons beim Wechsel erhalten.
  *  - „Quellen vergleichen“ liest beide und zeigt Unterschiede, ohne etwas zu ändern. Gewechselt wird nur von Hand.
  *
+ * Seit 2.4.0: Zugänge (EasyVerein-Token, HKCBase-Adresse und -Token) auf der Einstellungsseite eintragbar (Option
+ * hkc_sjn_credentials, Tokens nie angezeigt), mit „Verbindung testen“ je Quelle. Konstanten in wp-config.php haben Vorrang.
+ *
  * Später nachrüstbar, Betrag pro Formular: Fluent Forms rechnet serverseitig in
  * PaymentAction::applyDiscountCodes() mit $coupon->amount aus CouponModel::getValidCoupons() (FF Pro), ohne Filter.
  * Ein eigener Betrag pro Formular bräuchte einen Eingriff dort und in der AJAX-Antwort von fluentform_apply_coupon (FF Pro).
@@ -47,7 +50,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-const SJN_PLUGIN_VERSION  = '2.3.0';
+const SJN_PLUGIN_VERSION  = '2.4.0';
 const SJN_LEGACY_FORM_ID  = 30;
 const SJN_USED_MESSAGE    = 'Dieser Gutscheincode wurde bereits eingelöst.';
 const SJN_SETTINGS_OPTION = 'hkc_sjn_settings';
@@ -343,12 +346,25 @@ const SJN_SYNC_VERSION   = 'hkc_sjn_vorstand_sync_version';
 const SJN_TOKEN_STORE    = 'hkc_sjn_ev_token_store';
 const SJN_TOKEN_MAX_AGE  = 14 * DAY_IN_SECONDS;
 
-/** Token aus wp-config.php, Leerzeichen und ein vorangestelltes "Bearer" entfernt. */
-function sjn_ev_config_token() {
-	if ( ! defined( 'HKC_EASYVEREIN_TOKEN' ) || ! HKC_EASYVEREIN_TOKEN ) {
-		return '';
+const SJN_CREDENTIALS = 'hkc_sjn_credentials'; // Zugänge aus der Einstellungsseite (seit 2.4.0)
+
+/** True, wenn die Konstante in wp-config.php gesetzt ist (hat Vorrang vor der Einstellungsseite). */
+function sjn_from_config( $const ) {
+	return defined( $const ) && '' !== trim( (string) constant( $const ) );
+}
+
+/** Zugangswert: Konstante aus wp-config.php, sonst Eintrag der Einstellungsseite. */
+function sjn_credential( $key, $const ) {
+	if ( sjn_from_config( $const ) ) {
+		return trim( (string) constant( $const ) );
 	}
-	return trim( preg_replace( '/^\s*Bearer\s+/i', '', (string) HKC_EASYVEREIN_TOKEN ) );
+	$c = get_option( SJN_CREDENTIALS );
+	return is_array( $c ) ? trim( (string) ( $c[ $key ] ?? '' ) ) : '';
+}
+
+/** Ausgangstoken (wp-config.php oder Einstellungsseite), Leerzeichen und ein vorangestelltes "Bearer" entfernt. */
+function sjn_ev_config_token() {
+	return trim( preg_replace( '/^\s*Bearer\s+/i', '', sjn_credential( 'ev_token', 'HKC_EASYVEREIN_TOKEN' ) ) );
 }
 
 /** Gespeicherter (erneuerter) Token, solange in wp-config.php derselbe Ausgangstoken steht. */
@@ -451,7 +467,7 @@ function sjn_ev_maybe_refresh( $needed ) {
 		return 'Token erneuert';
 	}
 	if ( 401 === sjn_ev_probe( $store['token'] ) ) {
-		return 'Token erneuern nötig – bitte neuen Token in wp-config.php eintragen';
+		return 'Token erneuern nötig – bitte neuen EasyVerein-Token unter Zugänge eintragen';
 	}
 	return 'Token-Erneuerung fehlgeschlagen, bisheriger Token bleibt';
 }
@@ -487,10 +503,10 @@ function sjn_source_label( $source = null ) {
 
 /** Basisadresse der HKCBase-API ohne Schrägstrich am Ende, '' wenn nicht eingetragen. */
 function sjn_hb_base() {
-	if ( ! defined( 'HKC_HKCBASE_URL' ) || ! HKC_HKCBASE_URL ) {
+	$url = rtrim( sjn_credential( 'hb_url', 'HKC_HKCBASE_URL' ), '/' );
+	if ( '' === $url ) {
 		return '';
 	}
-	$url = rtrim( trim( (string) HKC_HKCBASE_URL ), '/' );
 	if ( ! preg_match( '#^https?://#i', $url ) ) {
 		$url = 'https://' . $url;
 	}
@@ -502,10 +518,7 @@ function sjn_hb_base() {
 }
 
 function sjn_hb_config_token() {
-	if ( ! defined( 'HKC_HKCBASE_TOKEN' ) || ! HKC_HKCBASE_TOKEN ) {
-		return '';
-	}
-	return trim( preg_replace( '/^\s*Bearer\s+/i', '', (string) HKC_HKCBASE_TOKEN ) );
+	return trim( preg_replace( '/^\s*Bearer\s+/i', '', sjn_credential( 'hb_token', 'HKC_HKCBASE_TOKEN' ) ) );
 }
 
 /** Gespeicherter (erneuerter) HKCBase-Token, solange in wp-config.php derselbe Ausgangstoken steht. */
@@ -534,7 +547,7 @@ function sjn_hb_token() {
 function sjn_hb_request( $path, $query = array(), $token = null ) {
 	$base = sjn_hb_base();
 	if ( '' === $base ) {
-		return new WP_Error( 'sjn_hb', 'HKCBase-Adresse (HKC_HKCBASE_URL) fehlt in wp-config.php' );
+		return new WP_Error( 'sjn_hb', 'HKCBase-Adresse fehlt (Einstellungen › HKC Gutscheine › Zugänge)' );
 	}
 	$url      = $query ? add_query_arg( array_map( 'rawurlencode', $query ), $base . $path ) : $base . $path;
 	$response = wp_remote_get( $url, array(
@@ -568,9 +581,9 @@ function sjn_hb_data( $res, $what ) {
 	}
 	$hint = array(
 		0   => 'keine gültige Antwort',
-		401 => 'Token abgelehnt (ungültig oder abgelaufen) – bitte neuen Token in wp-config.php eintragen',
+		401 => 'Token abgelehnt (ungültig oder abgelaufen) – bitte neuen Token unter Zugänge eintragen',
 		403 => 'keine Berechtigung – der Token-Benutzer braucht „Mitglieder: Lesen“',
-		404 => 'Adresse nicht gefunden – HKC_HKCBASE_URL prüfen',
+		404 => 'Adresse nicht gefunden – HKCBase-Adresse prüfen',
 		429 => 'zu viele Anfragen (Rate-Limit), später erneut versuchen',
 	);
 	$msg = $hint[ $code ] ?? ( 'HTTP ' . $code );
@@ -625,7 +638,7 @@ function sjn_hb_code_field() {
  */
 function sjn_hb_members() {
 	if ( '' === sjn_hb_token() ) {
-		return new WP_Error( 'sjn_hb', 'Kein HKCBase-Token (HKC_HKCBASE_TOKEN) eingetragen' );
+		return new WP_Error( 'sjn_hb', 'Kein HKCBase-Token eingetragen' );
 	}
 	// Eingeschränkte Rollen sehen nur einen Teil der Mitglieder; dann liefert /members/stats keinen Status.
 	$stats = sjn_hb_data( sjn_hb_request( '/members/stats' ), 'Kennzahlen' );
@@ -954,8 +967,8 @@ function sjn_sync_board_run( $manual ) {
 	$label = sjn_source_label();
 	if ( ! sjn_source_ready() ) {
 		sjn_log( false, SJN_SOURCE_HB === sjn_source()
-			? 'HKCBase nicht eingerichtet (HKC_HKCBASE_URL/HKC_HKCBASE_TOKEN), Abgleich nicht aktiv'
-			: 'Kein Token (HKC_EASYVEREIN_TOKEN) eingetragen, Abgleich nicht aktiv' );
+			? 'HKCBase nicht eingerichtet (Adresse/Token unter Zugänge), Abgleich nicht aktiv'
+			: 'Kein EasyVerein-Token eingetragen, Abgleich nicht aktiv' );
 		return;
 	}
 	$table = sjn_coupon_table();
@@ -1228,6 +1241,124 @@ add_action( 'admin_post_sjn_compare_sources', function () {
 	exit;
 } );
 
+/** Token kurz anzeigen: nur die letzten 4 Zeichen. */
+function sjn_mask( $token ) {
+	return '' === $token ? '' : '••••' . substr( $token, -4 );
+}
+
+add_action( 'admin_post_sjn_save_credentials', function () {
+	if ( ! current_user_can( 'manage_options' ) ) {
+		wp_die( 'Keine Berechtigung' );
+	}
+	check_admin_referer( 'sjn_save_credentials' );
+	$c      = get_option( SJN_CREDENTIALS );
+	$c      = is_array( $c ) ? $c : array();
+	$errors = array();
+	$clean  = function ( $field ) {
+		return isset( $_POST[ $field ] ) ? trim( preg_replace( '/^\s*Bearer\s+/i', '', sanitize_text_field( wp_unslash( $_POST[ $field ] ) ) ) ) : '';
+	};
+	$ev = $clean( 'ev_token' );
+	if ( '' !== $ev ) {
+		if ( preg_match( '/^[A-Za-z0-9]{20,}$/', $ev ) ) {
+			$c['ev_token'] = $ev;
+		} else {
+			$errors[] = 'EasyVerein-Token hat ein unerwartetes Format (nur Buchstaben und Ziffern) – nicht gespeichert';
+		}
+	}
+	if ( ! empty( $_POST['ev_delete'] ) ) {
+		unset( $c['ev_token'] );
+	}
+	if ( isset( $_POST['hb_url'] ) ) {
+		$url = esc_url_raw( trim( wp_unslash( $_POST['hb_url'] ) ), array( 'https', 'http' ) );
+		if ( '' !== trim( wp_unslash( $_POST['hb_url'] ) ) && '' === $url ) {
+			$errors[] = 'HKCBase-Adresse ungültig – nicht gespeichert';
+		} else {
+			$c['hb_url'] = $url;
+		}
+	}
+	$hb = $clean( 'hb_token' );
+	if ( '' !== $hb ) {
+		if ( preg_match( SJN_HB_TOKEN_REGEX, $hb ) ) {
+			$c['hb_token'] = $hb;
+		} else {
+			$errors[] = 'HKCBase-Token hat ein unerwartetes Format (hkc_…) – nicht gespeichert';
+		}
+	}
+	if ( ! empty( $_POST['hb_delete'] ) ) {
+		unset( $c['hb_token'] );
+	}
+	update_option( SJN_CREDENTIALS, $c, false );
+	delete_transient( SJN_EV_CACHE );
+	set_transient( 'hkc_sjn_notice_' . get_current_user_id(), $errors ? array( 'error', implode( '. ', $errors ) ) : array( 'success', 'Zugänge gespeichert. Mit „Verbindung testen“ prüfen.' ), 300 );
+	wp_safe_redirect( admin_url( 'options-general.php?page=hkc-gutscheine#sjn-zugaenge' ) );
+	exit;
+} );
+
+/** Verbindung zu einer Quelle prüfen (nur lesend). array( ok, text ). */
+function sjn_test_source( $source ) {
+	if ( ! sjn_source_ready( $source ) ) {
+		return array( false, sjn_source_label( $source ) . ': nicht eingerichtet' );
+	}
+	$t0 = microtime( true );
+	$d  = sjn_source_members( $source );
+	if ( is_wp_error( $d ) ) {
+		return array( false, sjn_source_label( $source ) . ': ' . $d->get_error_message() );
+	}
+	return array( true, sprintf( '%s: Verbindung OK – %d aktive Mitglieder, %d Vorstand, %d aktive mit Code (%.1f s)',
+		sjn_source_label( $source ), count( $d['active'] ), count( $d['board'] ), count( array_intersect_key( $d['codes'], $d['active'] ) ), microtime( true ) - $t0 ) );
+}
+
+add_action( 'admin_post_sjn_test_source', function () {
+	if ( ! current_user_can( 'manage_options' ) ) {
+		wp_die( 'Keine Berechtigung' );
+	}
+	check_admin_referer( 'sjn_test_source' );
+	$src = isset( $_GET['source'] ) && SJN_SOURCE_HB === $_GET['source'] ? SJN_SOURCE_HB : SJN_SOURCE_EV;
+	list( $ok, $text ) = sjn_test_source( $src );
+	set_transient( 'hkc_sjn_notice_' . get_current_user_id(), array( $ok ? 'success' : 'error', $text ), 300 );
+	wp_safe_redirect( admin_url( 'options-general.php?page=hkc-gutscheine#sjn-zugaenge' ) );
+	exit;
+} );
+
+/** Bereich „Zugänge“: Tokens und Adresse, Werte aus wp-config.php haben Vorrang. */
+function sjn_credentials_section() {
+	echo '<h2 id="sjn-zugaenge">Zugänge</h2>';
+	$notice = get_transient( 'hkc_sjn_notice_' . get_current_user_id() );
+	if ( is_array( $notice ) ) {
+		delete_transient( 'hkc_sjn_notice_' . get_current_user_id() );
+		echo '<div class="notice notice-' . esc_attr( $notice[0] ) . ' inline"><p>' . esc_html( $notice[1] ) . '</p></div>';
+	}
+	echo '<p>Tokens werden nie angezeigt (nur die letzten 4 Zeichen). Leer lassen = unverändert. Beide Tokens werden automatisch erneuert.</p>';
+	echo '<form method="post" action="' . esc_url( admin_url( 'admin-post.php' ) ) . '" autocomplete="off">';
+	wp_nonce_field( 'sjn_save_credentials' );
+	echo '<input type="hidden" name="action" value="sjn_save_credentials"><table class="form-table" role="presentation">';
+	$test = function ( $src ) {
+		return ' <a class="button" href="' . esc_url( wp_nonce_url( admin_url( 'admin-post.php?action=sjn_test_source&source=' . $src ), 'sjn_test_source' ) ) . '">Verbindung testen</a>';
+	};
+	$row = function ( $label, $name, $const, $current, $is_secret, $delete ) {
+		echo '<tr><th scope="row"><label for="sjn-' . esc_attr( $name ) . '">' . esc_html( $label ) . '</label></th><td>';
+		if ( sjn_from_config( $const ) ) {
+			echo '<em>steht in wp-config.php (' . esc_html( $const ) . ') und hat Vorrang' . ( $is_secret ? ': ' . esc_html( sjn_mask( $current ) ) : ': ' . esc_html( $current ) ) . '</em>';
+		} elseif ( $is_secret ) {
+			echo '<input type="password" id="sjn-' . esc_attr( $name ) . '" name="' . esc_attr( $name ) . '" value="" class="regular-text" autocomplete="new-password" placeholder="' . esc_attr( '' === $current ? 'nicht eingetragen' : 'gespeichert ' . sjn_mask( $current ) ) . '">';
+			if ( '' !== $current ) {
+				echo ' <label><input type="checkbox" name="' . esc_attr( $delete ) . '" value="1"> entfernen</label>';
+			}
+		} else {
+			echo '<input type="url" id="sjn-' . esc_attr( $name ) . '" name="' . esc_attr( $name ) . '" value="' . esc_attr( $current ) . '" class="regular-text" placeholder="https://base.hkc-magdeburg.de">';
+		}
+		echo '</td></tr>';
+	};
+	$row( 'EasyVerein-Token (nur lesen)', 'ev_token', 'HKC_EASYVEREIN_TOKEN', sjn_ev_config_token(), true, 'ev_delete' );
+	$row( 'HKCBase-Adresse', 'hb_url', 'HKC_HKCBASE_URL', sjn_credential( 'hb_url', 'HKC_HKCBASE_URL' ), false, '' );
+	$row( 'HKCBase-Token', 'hb_token', 'HKC_HKCBASE_TOKEN', sjn_hb_config_token(), true, 'hb_delete' );
+	echo '</table>';
+	submit_button( 'Zugänge speichern', 'secondary', 'submit', false );
+	echo $test( SJN_SOURCE_EV ) . ' <span style="margin:0 4px">EasyVerein</span>' . $test( SJN_SOURCE_HB ) . ' <span style="margin:0 4px">HKCBase</span>';
+	echo '<p class="description">HKCBase-Token: in HKCBase unter Integrationen › API-Zugänge, von einem Benutzer mit „Mitglieder: Lesen“ ohne Gruppen-Einschränkung.</p>';
+	echo '</form>';
+}
+
 /** Bereich „Datenquelle“ der Einstellungsseite. */
 function sjn_source_section() {
 	$current = sjn_source();
@@ -1236,15 +1367,15 @@ function sjn_source_section() {
 		echo '<div class="notice notice-success inline"><p>Datenquelle gewechselt. Wirkt sofort beim Einlösen unbekannter Codes; die Coupons werden beim nächsten Abgleich angepasst („Jetzt abgleichen“).</p></div>';
 	}
 	if ( isset( $_GET['source_error'] ) ) {
-		echo '<div class="notice notice-error inline"><p>Nicht gewechselt: Diese Quelle ist noch nicht eingerichtet (Zugangsdaten in wp-config.php fehlen).</p></div>';
+		echo '<div class="notice notice-error inline"><p>Nicht gewechselt: Diese Quelle ist noch nicht eingerichtet (Zugänge unten eintragen).</p></div>';
 	}
 	echo '<p>Aktiv: <strong>' . esc_html( sjn_source_label() ) . '</strong>. Die Website liest nur; Codes vergibt das HKC Portal.</p>';
 	echo '<form method="post" action="' . esc_url( admin_url( 'admin-post.php' ) ) . '" onsubmit="return confirm(\'Datenquelle wirklich wechseln?\');">';
 	wp_nonce_field( 'sjn_save_source' );
 	echo '<input type="hidden" name="action" value="sjn_save_source">';
 	$rows = array(
-		SJN_SOURCE_EV => 'EasyVerein' . ( sjn_source_ready( SJN_SOURCE_EV ) ? '' : ' – nicht eingerichtet (HKC_EASYVEREIN_TOKEN fehlt)' ),
-		SJN_SOURCE_HB => 'HKCBase' . ( sjn_source_ready( SJN_SOURCE_HB ) ? ' (' . sjn_hb_base() . ')' : ' – nicht eingerichtet (HKC_HKCBASE_URL und HKC_HKCBASE_TOKEN in wp-config.php eintragen)' ),
+		SJN_SOURCE_EV => 'EasyVerein' . ( sjn_source_ready( SJN_SOURCE_EV ) ? '' : ' – nicht eingerichtet (Token unter Zugänge eintragen)' ),
+		SJN_SOURCE_HB => 'HKCBase' . ( sjn_source_ready( SJN_SOURCE_HB ) ? ' (' . sjn_hb_base() . ')' : ' – nicht eingerichtet (Adresse und Token unter Zugänge eintragen)' ),
 	);
 	foreach ( $rows as $key => $text ) {
 		echo '<p><label><input type="radio" name="source" value="' . esc_attr( $key ) . '"' . checked( $current, $key, false ) . disabled( ! sjn_source_ready( $key ), true, false ) . '> ' . esc_html( $text ) . '</label></p>';
@@ -1325,6 +1456,7 @@ function sjn_settings_page() {
 	echo '<p><label>Rabatt für Mitglieder in €: <input type="text" name="amount" value="' . esc_attr( number_format( $settings['amount'], 2, ',', '' ) ) . '" size="6"></label></p>';
 	submit_button( 'Speichern' );
 	echo '</form>';
+	sjn_credentials_section();
 	sjn_source_section();
 	$missing = get_option( SJN_MISSING_OPTION );
 	if ( is_array( $missing ) && $missing ) {
