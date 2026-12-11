@@ -19,6 +19,7 @@ php werkzeuge/test-hkcbase/site-test.php /tmp/site-wp members "$(php werkzeuge/t
 php werkzeuge/test-hkcbase/site-test.php /tmp/site-wp switch
 php werkzeuge/test-hkcbase/site-test.php /tmp/site-wp sync manual
 php werkzeuge/test-hkcbase/site-test.php /tmp/site-wp redeem ABCD-EFGH yes
+SJN_HB_URL=none SJN_HB_TOKEN=none php werkzeuge/test-hkcbase/cred-test.php /tmp/site-wp "$(cat /tmp/sjn-test/token)"   # Zugänge-Formular
 ```
 
 `hb-mutate.php` ändert Testdaten in HKCBase (Code setzen, Austritt, Vorstand, Token altern lassen).
