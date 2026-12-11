@@ -9,7 +9,7 @@ Gutscheincodes für Vereinsmitglieder aus EasyVerein.
 
 | Ordner | Was liegt dort |
 |---|---|
-| `plugin/hkc-sjn-gutschein/` | WordPress-Plugin „HKC San-Ju-Nen Gutschein“, aktueller Stand **2.2.0** (live). Jede Version 1.0.0–2.2.0 ist ein eigener Commit mit Tag `plugin-vX.Y.Z`. |
+| `plugin/hkc-sjn-gutschein/` | WordPress-Plugin „HKC San-Ju-Nen Gutschein“, live **2.2.0**, vorbereitet **2.3.0** (Datenquelle EasyVerein/HKCBase umschaltbar). Jede Version 1.0.0–2.2.0 ist ein eigener Commit mit Tag `plugin-vX.Y.Z`. |
 | `doku/` | Dokumentation der Anmeldeseite, Änderungsprotokolle (04.11., 10.11., 11.11., 20.11.2026), Übergabe-Notizen, Screenshot |
 | `skripte/` | Python-Skripte für EasyVerein (Mitglieder lesen, Codes erzeugen/erweitern/eintragen) |
 | `werkzeuge/` | Hilfsdateien: Gutscheinfeld-Automatik (JS), Einmal-Plugin, Kalenderdatei, Mail-Umleitung der Testkopie |
@@ -25,6 +25,23 @@ Gutscheincodes für Vereinsmitglieder aus EasyVerein.
   „Mitgliederrabatt“ (Standard 10 €). Jeder Code gilt einmal pro Veranstaltung.
 - Der EasyVerein-Token steht **nur** in `wp-config.php` als `HKC_EASYVEREIN_TOKEN`
   und wird vom Plugin automatisch erneuert.
+
+## Datenquelle EasyVerein oder HKCBase (ab 2.3.0)
+
+HKCBase (eigene Vereinsverwaltung, Projekt „Vereinssoftware“) soll EasyVerein ablösen. Ab 2.3.0 kann das Plugin
+Mitglieder, Vorstand und Gutscheincodes wahlweise aus HKCBase lesen. Standard bleibt **EasyVerein**.
+
+1. In `wp-config.php` zusätzlich eintragen (Token von einem HKCBase-Benutzer mit „Mitglieder: Lesen“, ohne Gruppen-Einschränkung):
+   ```php
+   define( 'HKC_HKCBASE_URL', 'https://base.hkc-magdeburg.de' );
+   define( 'HKC_HKCBASE_TOKEN', 'hkc_…' );
+   ```
+2. Einstellungen › HKC Gutscheine › **Quellen vergleichen (ändert nichts)**: liest beide Quellen und zeigt Unterschiede
+   (aktive Mitglieder, Vorstand, Codes). Erst wechseln, wenn dort „Beide Quellen liefern dieselben …“ steht.
+3. Datenquelle auf HKCBase stellen, speichern, „Jetzt abgleichen“. Zurück geht es genauso.
+
+HKCBase wird nur gelesen (`/members`, `/member-groups`, `/custom-fields`, `/members/stats`). Der Token gilt 30 Tage;
+das Plugin erneuert ihn ab Tag 15 beim nächtlichen Abgleich selbst. Tests: `werkzeuge/test-hkcbase/`.
 
 ## Installation des Plugins
 
